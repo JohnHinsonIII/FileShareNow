@@ -1,0 +1,66 @@
+# FileShareNow v1.1 — Prod build
+
+Secure file sharing, collaboration, and content management in **one PHP file**.
+Feature model: OpenText Core Content Management / Core Share. Security core, demo mode, and e-mail & notifications: ProposalGatewayHub-FED v2.0.
+Developed by John H. Hinson III, PhD. (Not affiliated with OpenText.)
+
+## Deploy (Hostinger, via GitHub)
+
+This repo deploys automatically to Hostinger: every push to `main` uploads `index.php`
+over FTP with GitHub Actions. See **[DEPLOY.md](DEPLOY.md)** for one-time setup
+(FTP secrets, target folder, PHP version).
+
+After the first deploy:
+
+1. Open `https://yourdomain/filesharenow/` and create the first Administrator.
+2. New installations start in **demo mode**: the password is optional and everyone signs in by picking their name. For real use, set your password (Administration → My account), then turn demo mode off in Administration → Settings; MFA enrollment then applies at next sign-in.
+3. To turn on e-mail: Administration → Email & notifications → enter the From address (and SMTP server, or leave blank for the host's mail), send a test, and add the cron job shown there (hPanel → Advanced → Cron Jobs).
+
+**Upgrading from v1.0:** replace index.php only. The database upgrades itself on first visit; existing data is kept. Existing installations keep their current demo-mode setting. Do not upload the `archive/` folder — it holds the previous build for rollback only.
+
+On first visit the app creates **one data folder** (locked with a deny-all `.htaccess`):
+
+| Path | What it holds |
+|---|---|
+| `data/fileshare.db` | The only database: users, content, sharing, links, workflows, sessions, settings, audit trail |
+| `data/security.log` | The only log (JSON lines, rotates at 5 MB) |
+| `data/files/` | Documents and versions, AES-256-GCM encrypted, random names |
+| `data/tmp/` | In-progress uploads and ZIP downloads (auto-cleaned) |
+| `data/.app-key.php` | Encryption key — **back up together with the database** |
+
+**Backup:** copy the `data` folder. **Restore:** put it back. For extra protection, set `FSN_DATA_DIR` at the top of index.php to a folder outside `public_html`.
+
+## Features (OpenText Core–style)
+
+- **Document management** — My Files, folders, grid/list views, drag-and-drop chunked uploads (no host upload-size limit), version history with restore, ZIP download, in-browser preview (PDF, images, text) and editing (.md/.txt/.csv).
+- **Business workspaces from business scenarios** — Project, Sales Opportunity, Contract, Employee File (HR), Customer Service Case, Proposal, General; each seeds a folder structure, reference field, status, and members.
+- **Secure sharing** — share with people as Viewer / Commenter / Editor / Manager (inherited down folders, capped by account role); **public links** with password, expiration, view-only, and download limits; every view/download logged; admin view of all links.
+- **Workflows** — sequential Approval, Review, and **Digital signature** (typed name + password re-authentication, bound to the document's SHA-256 and version). Tasks inbox, notifications.
+- **Information governance** — classification (Public / Internal / Confidential / Restricted), **automatic PII classification** (SSN, Luhn-checked card numbers → Restricted), retention dates, legal holds, recycle bin with retention purge.
+- **Content assistant** — summarize, key terms, dates/amounts/e-mails, ask questions across documents, compare two documents. Runs on the server; no content is sent to any outside service. Reads Word, Excel, PowerPoint, text-based PDF, and text.
+- **Search** — names, tags, descriptions, and text inside documents; filters by type and classification.
+- Comments with @mentions, favorites, recent, dashboard with activity feed, in-app notifications, per-user storage quotas.
+
+## New in v1.1
+
+- **Demo users** — demo mode is on for new installs. Administrators can add users with no password (they sign in from the name picker) or click **Add sample demo users** to create one Content Manager, Member, and Viewer. Users without a password are flagged “No password (demo)”.
+- **E-mail & notifications** (ported from ProposalGatewayHub-FED):
+  - Mail server settings: SMTP with STARTTLS/TLS and certificate verification, or the host's PHP mail(); SMTP password encrypted at rest and never sent to the browser; test e-mail.
+  - **Notification groups**: named address lists; create, edit, duplicate, delete, pause; default groups.
+  - **Folder / workspace notifications** (🔔 on any folder): choose groups, extra addresses, and which activity triggers e-mail (uploads, edits, deletions, restores, moves, comments, sharing, public-link downloads, workflows, governance changes). Activity is batched into one summary e-mail after a quiet period.
+  - **Personal notices** by e-mail: items shared with you, tasks waiting, @mentions, workflow results.
+  - **✉ Email**: send links to selected items (never attachments) to people, groups, or any address; “Email this link” sends a public link. Limited to 30 per user per hour.
+  - Mail log, “Send queued now”, and a token-protected cron URL for cPanel.
+
+## Security (carried over from ProposalGatewayHub, NIST 800-53 / FedRAMP Moderate aligned)
+
+TOTP MFA (IA-2), password policy and 24-password history (IA-5), lockout after failed attempts (AC-7), system-use banner (AC-8), previous-logon notice (AC-9), inactivity lock and session termination (AC-11/12), role-based access enforced on the server (AC-3/6), encrypted sessions in SQLite, CSRF tokens + same-origin checks, strict nonce-based CSP and security headers, rate limiting (SC-5), HTTPS enforcement + HSTS (SC-8), AES-256-GCM at rest for files, text indexes, MFA secrets, and sessions (SC-28), blocked executable types incl. double extensions (SI-3), append-only SHA-256 hash-chained audit log with integrity check and CSV export (AU-9), generic errors only (SI-11). Optional demo mode for sample-data demonstrations.
+
+## Roles
+
+| Role | Can do |
+|---|---|
+| Administrator | Everything, including users, sessions, settings |
+| Content Manager | Upload, workspaces, public links, workflows, legal holds, audit log, e-mail, notification groups |
+| Member | Upload, public links, workflows, e-mail and folder notifications |
+| Viewer | View, download, and comment on items shared with them |

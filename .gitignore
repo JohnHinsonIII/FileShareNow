@@ -1,0 +1,22 @@
+# ── Runtime data: NEVER commit ─────────────────────────────
+# Database, encryption key, encrypted user files, logs, temp uploads.
+# The app creates this folder on first visit on the server.
+data/
+logs/
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+*.log
+.app-key.php
+
+# ── OS / editor clutter ───────────────────────────────────
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+
+# ── Local secrets ─────────────────────────────────────────
+.env
+.env.*
