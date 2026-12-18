@@ -1,5 +1,5 @@
 # Deploys FileShareNow to Hostinger over FTP on every push to main.
-# Only changed files are uploaded. The server's data/ folder is never touched.
+# Uses lftp mirror (no deletes), so the server's data/ folder is never touched.
 #
 # Required GitHub secrets (Settings → Secrets and variables → Actions):
 #   FTP_SERVER     e.g. ftp.yourdomain.com  (hPanel → Files → FTP Accounts)
@@ -29,79 +29,37 @@ jobs:
       - name: PHP syntax check
         run: php -l index.php
 
-      - name: Upload to Hostinger via FTP
-        id: ftp1
-        continue-on-error: true
-        uses: SamKirkland/FTP-Deploy-Action@v4.3.5
-        with:
-          server: ${{ secrets.FTP_SERVER }}
-          username: ${{ secrets.FTP_USERNAME }}
-          password: ${{ secrets.FTP_PASSWORD }}
-          protocol: ftp
-          port: 21
-          timeout: 120000
-          server-dir: ${{ vars.FTP_SERVER_DIR || './' }}
-          exclude: |
-            **/.git*
-            **/.git*/**
-            .github/**
-            data/**
-            logs/**
-            archive/**
-            README.md
-            DEPLOY.md
-            **/.DS_Store
+      - name: Install lftp
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq lftp
 
-      - name: Wait before retry
-        if: steps.ftp1.outcome == 'failure'
-        run: sleep 20
-
-      - name: Retry upload (attempt 2)
-        id: ftp2
-        if: steps.ftp1.outcome == 'failure'
-        continue-on-error: true
-        uses: SamKirkland/FTP-Deploy-Action@v4.3.5
-        with:
-          server: ${{ secrets.FTP_SERVER }}
-          username: ${{ secrets.FTP_USERNAME }}
-          password: ${{ secrets.FTP_PASSWORD }}
-          protocol: ftp
-          port: 21
-          timeout: 120000
-          server-dir: ${{ vars.FTP_SERVER_DIR || './' }}
-          exclude: |
-            **/.git*
-            **/.git*/**
-            .github/**
-            data/**
-            logs/**
-            archive/**
-            README.md
-            DEPLOY.md
-            **/.DS_Store
-
-      - name: Wait before final retry
-        if: steps.ftp1.outcome == 'failure' && steps.ftp2.outcome == 'failure'
-        run: sleep 40
-
-      - name: Retry upload (attempt 3)
-        if: steps.ftp1.outcome == 'failure' && steps.ftp2.outcome == 'failure'
-        uses: SamKirkland/FTP-Deploy-Action@v4.3.5
-        with:
-          server: ${{ secrets.FTP_SERVER }}
-          username: ${{ secrets.FTP_USERNAME }}
-          password: ${{ secrets.FTP_PASSWORD }}
-          protocol: ftp
-          port: 21
-          timeout: 120000
-          server-dir: ${{ vars.FTP_SERVER_DIR || './' }}
-          exclude: |
-            **/.git*
-            **/.git*/**
-            .github/**
-            data/**
-            logs/**
-            archive/**
-            README.md
-            DEPLOY.md
-            **/.DS_Store
+      - name: Upload to Hostinger via FTP (lftp)
+        env:
+          FTP_SERVER: ${{ secrets.FTP_SERVER }}
+          FTP_USERNAME: ${{ secrets.FTP_USERNAME }}
+          FTP_PASSWORD: ${{ secrets.FTP_PASSWORD }}
+          TARGET_DIR: ${{ vars.FTP_SERVER_DIR || './' }}
+        run: |
+          for attempt in 1 2 3; do
+            echo "── Attempt $attempt ──"
+            if lftp -c "
+              set ftp:ssl-allow no;
+              set ftp:passive-mode on;
+              set ftp:prefer-epsv no;
+              set net:timeout 30;
+              set net:max-retries 2;
+              set net:reconnect-interval-base 5;
+              set xfer:use-temp-file yes;
+              open -u \"$FTP_USERNAME\",\"$FTP_PASSWORD\" \"$FTP_SERVER\";
+              mirror --reverse --verbose --parallel=1 \
+                --exclude-glob .git/ --exclude-glob .github/ \
+                --exclude-glob .gitignore --exclude-glob .DS_Store \
+                --exclude-glob data/ --exclude-glob logs/ --exclude-glob archive/ \
+                --exclude-glob README.md --exclude-glob DEPLOY.md \
+                ./ \"$TARGET_DIR\";
+              cls -l \"$TARGET_DIR\";
+            "; then
+              echo "✅ Deploy complete"; exit 0
+            fi
+            echo "Attempt $attempt failed; retrying in 15s"; sleep 15
+          done
+          echo "❌ Upload failed after 3 attempts"; exit 1
