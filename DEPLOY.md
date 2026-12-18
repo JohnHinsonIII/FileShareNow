@@ -19,15 +19,15 @@ creates its own `data/` folder on first visit, and deploys never touch it.
 ### 1. Hostinger (hPanel)
 1. **Websites → Manage → Advanced → PHP Configuration**: PHP 8.1 or newer, with
    `pdo_sqlite`, `openssl`, `zip`, `fileinfo` enabled.
-2. **Files → FTP Accounts**: note the FTP host, username and password
-   (or create a dedicated FTP account limited to the app folder).
-3. Decide the target folder, e.g. `public_html/filesharenow/`
-   (→ `https://yourdomain.com/filesharenow/`), or `public_html/` for a subdomain root.
+2. **Files → FTP Accounts**: use an FTP account whose **Directory** is the app's
+   web folder, e.g. `/home/<user>/domains/uneklab.pro/public_html/filesharenow`
+   (→ `https://uneklab.pro/filesharenow/`). The workflow uploads into the FTP
+   account's own folder (`./`), so the account's Directory decides where the app lives.
 
 ### 2. GitHub repository
 **Settings → Secrets and variables → Actions**
 - *Secrets*: `FTP_SERVER`, `FTP_USERNAME`, `FTP_PASSWORD`
-- *Variables* (optional): `FTP_SERVER_DIR` — e.g. `public_html/filesharenow/` (keep the trailing `/`)
+- *Variables* (optional): `FTP_SERVER_DIR` — a subfolder inside the FTP account, e.g. `public_html/filesharenow/` for an account rooted at the domain folder (keep the trailing `/`). Default `./`.
 
 ### 3. First deploy
 Push to `main`, or run it manually: **Actions → Deploy to Hostinger → Run workflow**.

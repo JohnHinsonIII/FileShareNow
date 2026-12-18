@@ -6,7 +6,7 @@
 #   FTP_USERNAME   e.g. u123456789.yourdomain.com
 #   FTP_PASSWORD   the FTP account password
 # Optional repository variable (Settings → Secrets and variables → Actions → Variables):
-#   FTP_SERVER_DIR  target folder, must end with "/" (default: public_html/filesharenow/)
+#   FTP_SERVER_DIR  folder inside the FTP account, must end with "/" (default: ./ = the FTP account's own folder)
 
 name: Deploy to Hostinger
 
@@ -37,7 +37,7 @@ jobs:
           password: ${{ secrets.FTP_PASSWORD }}
           protocol: ftp
           port: 21
-          server-dir: ${{ vars.FTP_SERVER_DIR || 'public_html/filesharenow/' }}
+          server-dir: ${{ vars.FTP_SERVER_DIR || './' }}
           exclude: |
             **/.git*
             **/.git*/**
