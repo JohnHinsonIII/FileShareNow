@@ -1,7 +1,7 @@
 <?php
 /**
  * ═══════════════════════════════════════════════════════════════════
- *  FileShareNow — v1.1 (Prod build)
+ *  FileShareNow — v1.2 (Prod build)
  *  Secure file sharing, collaboration, and content management
  *  (feature model: OpenText Core Content Management / Core Share)
  *  SINGLE-FILE PHP 8.1+ / SQLite multi-user application
@@ -48,7 +48,7 @@ define('FSN_KEY_FILE', '');              // optional key file outside the web ro
 define('FSN_FORCE_HTTPS', true);         // SC-8 (localhost exempt for testing)
 define('FSN_TRUST_PROXY', false);        // true only behind Cloudflare / a proxy
 define('FSN_APP_NAME', 'FileShareNow');
-define('FSN_APP_VERSION', 'v1.1');
+define('FSN_APP_VERSION', 'v1.2');
 define('FSN_ISSUER', 'FileShareNow');    // label in authenticator apps
 /* ── DEMO MODE ─────────────────────────────────────────────────────
  * Initial value for NEW installations (as in ProposalGatewayHub-FED).
@@ -374,6 +374,11 @@ function dbInit(PDO $pdo): void {
     CREATE TABLE IF NOT EXISTS workspaces (id TEXT PRIMARY KEY, name TEXT NOT NULL, scenario TEXT NOT NULL, reference TEXT NOT NULL DEFAULT '',
         description TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'Active', root_id TEXT NOT NULL, owner_id TEXT NOT NULL,
         created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, deleted_at INTEGER NOT NULL DEFAULT 0);
+    CREATE TABLE IF NOT EXISTS assignments (id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL, title TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'Homework',
+        course TEXT NOT NULL DEFAULT '', due_date TEXT NOT NULL DEFAULT '', due_time TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'Not started',
+        priority TEXT NOT NULL DEFAULT 'Normal', points REAL, max_points REAL, weight REAL, node_id TEXT NOT NULL DEFAULT '', notes TEXT NOT NULL DEFAULT '',
+        submitted_at INTEGER NOT NULL DEFAULT 0, created_by TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, updated_by TEXT NOT NULL DEFAULT '', updated_at INTEGER NOT NULL);
+    CREATE INDEX IF NOT EXISTS ix_asg_ws ON assignments(workspace_id, due_date);
     CREATE TABLE IF NOT EXISTS workflows (id TEXT PRIMARY KEY, node_id TEXT NOT NULL, type TEXT NOT NULL, title TEXT NOT NULL, message TEXT NOT NULL DEFAULT '',
         status TEXT NOT NULL DEFAULT 'In progress', node_version INTEGER NOT NULL DEFAULT 1, due TEXT NOT NULL DEFAULT '',
         created_by TEXT NOT NULL, created_at INTEGER NOT NULL, completed_at INTEGER NOT NULL DEFAULT 0);
@@ -519,8 +524,16 @@ const SCENARIOS = [
     'hr'       => ['label' => 'Employee File (HR)', 'icon' => '🧑‍💼', 'ref' => 'Employee ID', 'folders' => ['Onboarding' => [], 'Personnel Actions' => [], 'Performance' => [], 'Training & Certifications' => [], 'Benefits' => []]],
     'customer' => ['label' => 'Customer Service Case', 'icon' => '🎧', 'ref' => 'Case number', 'folders' => ['Intake' => [], 'Evidence & Attachments' => [], 'Correspondence' => [], 'Resolution' => []]],
     'proposal' => ['label' => 'Proposal', 'icon' => '📝', 'ref' => 'Solicitation number', 'folders' => ['Solicitation' => ['Amendments' => [], 'Q&A' => []], 'Proposal Development' => ['Pink Team' => [], 'Red Team' => [], 'Gold Team' => []], 'Proposal Management' => [], 'Pricing' => [], 'Final Submission' => []]],
+    'academic' => ['label' => 'Course / School Assignments', 'icon' => '🎓', 'ref' => 'Course code / Class', 'tracker' => 'assignments',
+                   'folders' => ['01 Syllabus & Schedule' => [], '02 Assignments' => ['Instructions & Rubrics' => [], 'Drafts' => []], '03 Submitted Work' => [], '04 Graded & Feedback' => [],
+                                 '05 Class Notes' => [], '06 Readings & Resources' => [], '07 Exams & Quizzes' => ['Study Guides' => []]]],
     'blank'    => ['label' => 'General Workspace', 'icon' => '🗂️', 'ref' => 'Reference', 'folders' => ['Documents' => []]],
 ];
+/* Assignment tracker (Course / School Assignments workspaces) */
+const ASG_KINDS = ['Homework', 'Reading', 'Essay / Paper', 'Project', 'Lab', 'Discussion post', 'Presentation', 'Quiz', 'Exam', 'Other'];
+const ASG_STATUSES = ['Not started', 'In progress', 'Submitted', 'Graded', 'Excused'];
+const ASG_OPEN = ['Not started', 'In progress'];
+const ASG_PRIORITIES = ['Low', 'Normal', 'High'];
 const DOC_TYPES = ['', 'Agreement', 'Correspondence', 'Deliverable', 'Invoice', 'Meeting Notes', 'Plan', 'Policy', 'Presentation', 'Proposal', 'Report', 'Specification', 'Template', 'Other'];
 
 function demo(): bool { return (bool)(settings()['demoMode'] ?? false); }
@@ -584,7 +597,7 @@ function statusPayload(string $state, ?array $u, string $reason = ''): array {
             'chunkBytes' => FSN_CHUNK, 'mailReady' => mailReady(), 'emailUserNotices' => (bool)$S['emailUserNotices'], 'externalSharing' => (bool)$S['externalSharing'], 'linkMaxDays' => (int)$S['linkMaxDays'], 'linkRequirePassword' => (bool)$S['linkRequirePassword']],
         'app' => ['name' => FSN_APP_NAME, 'version' => FSN_APP_VERSION, 'encryptionAtRest' => cryptoAvailable(), 'zip' => class_exists('ZipArchive')],
         'roles' => ROLES, 'perms' => PERMS, 'classifications' => CLASSIFICATIONS, 'docTypes' => DOC_TYPES,
-        'scenarios' => array_map(fn($s) => ['label' => $s['label'], 'icon' => $s['icon'], 'ref' => $s['ref']], SCENARIOS),
+        'scenarios' => array_map(fn($s) => ['label' => $s['label'], 'icon' => $s['icon'], 'ref' => $s['ref'], 'tracker' => $s['tracker'] ?? ''], SCENARIOS),
         'roleCaps' => array_map('capsFor', array_combine(array_keys(ROLES), array_keys(ROLES)))];
     if ($u) {
         $p['user'] = publicUser($u); $p['caps'] = capsFor($u['role']);
@@ -808,13 +821,18 @@ function purgeNode(array $n): void {
         foreach ($v->fetchAll(PDO::FETCH_COLUMN) as $st) { try { @unlink(storagePath($st)); } catch (Throwable) {} }
         db()->prepare('DELETE FROM versions WHERE node_id=?')->execute([$n['id']]);
     }
-    foreach (['shares', 'links', 'comments', 'favorites', 'recent'] as $t) db()->prepare("DELETE FROM $t WHERE node_id=?")->execute([$n['id']]);
+    foreach (['shares', 'links', 'comments', 'favorites', 'recent', 'item_notify'] as $t) db()->prepare("DELETE FROM $t WHERE node_id=?")->execute([$n['id']]);
     db()->prepare('DELETE FROM nodes WHERE id=?')->execute([$n['id']]);
 }
 function purgeTree(array $n): void {
     $ids = $n['type'] === 'folder' ? descendants($n['id'], (int)$n['deleted_at']) : [];
     foreach (array_reverse($ids) as $d) { $r = nodeRow($d, true); if ($r) purgeNode($r); }
     purgeNode($n);
+    $w = db()->prepare('SELECT id FROM workspaces WHERE root_id=?'); $w->execute([$n['id']]);
+    foreach ($w->fetchAll(PDO::FETCH_COLUMN) as $wid) {   // workspace root purged → remove the workspace and its tracker data
+        db()->prepare('DELETE FROM assignments WHERE workspace_id=?')->execute([$wid]);
+        db()->prepare('DELETE FROM workspaces WHERE id=?')->execute([$wid]);
+    }
 }
 
 /* ── Text extraction (search, content assistant, PII auto-classification) ── */
@@ -915,6 +933,7 @@ function handleApi(): never {
     $body = json_decode((string)file_get_contents('php://input', false, null, 0, FSN_MAX_BODY + 1), true);
     if (!is_array($body)) fail('Malformed request');
     $action = cleanStr($body['action'] ?? '', 40);
+    $GLOBALS['FSN_TODAY'] = is_string($body['today'] ?? null) && preg_match('/^\d{4}-\d{2}-\d{2}$/', $body['today']) ? $body['today'] : gmdate('Y-m-d');
     if (!rateLimit('api_' . clientIp(), 900, 60)) fail('Too many requests. Please slow down.', 429);
     if ($action !== 'auth.status' && !csrfValid()) fail('Your page is out of date. Reload and try again.', 403, ['csrf' => csrfToken()]);
     [$STATE, $U, $REASON] = sessionState();
@@ -1386,7 +1405,7 @@ function handleContent(string $action, array $body, array $U, array $S): never {
         $names = []; $now = time();
         foreach (itemIds($body['ids'] ?? null) as $id) {
             $n = loadNode($id, 4);
-            if ($n['parent_id'] === '' && $n['workspace_id'] !== '') fail('Delete a workspace from the Workspaces page.');
+            if ($n['parent_id'] === '' && $n['workspace_id'] !== '') fail('To delete a workspace, use 🗑 Delete on the workspace banner or the Workspaces page.');
             if ($b = governanceBlock($n)) fail("Cannot delete: $b");
             db()->prepare('UPDATE nodes SET deleted_at=?, deleted_by=?, deleted_root=1 WHERE id=?')->execute([$now, $U['name'], $n['id']]);
             if ($n['type'] === 'folder') { $u = db()->prepare('UPDATE nodes SET deleted_at=?, deleted_by=?, deleted_root=0 WHERE id=? AND deleted_at=0'); foreach (descendants($n['id']) as $d) $u->execute([$now, $U['name'], $d]); }
@@ -1676,6 +1695,14 @@ function handleContent(string $action, array $body, array $U, array $S): never {
             db()->prepare("UPDATE nodes SET deleted_at=0, deleted_by='', deleted_root=0, parent_id=?, name=?, workspace_id=? WHERE id=?")->execute([$parent, $name, $ws, $r['id']]);
             $u = db()->prepare("UPDATE nodes SET deleted_at=0, deleted_by='' WHERE id=?"); foreach ($desc as $d) $u->execute([$d]);
             if ($r['type'] === 'folder') setWorkspaceDeep($r['id'], $ws);
+            $wq = db()->prepare('SELECT * FROM workspaces WHERE root_id=? AND deleted_at>0'); $wq->execute([$r['id']]);
+            if ($wr = $wq->fetch()) {   // a deleted workspace: reactivate it (renaming if an active workspace now uses the name)
+                $wn = $wr['name']; $dup = db()->prepare('SELECT 1 FROM workspaces WHERE name=? COLLATE NOCASE AND deleted_at=0 AND id<>?');
+                for ($i = 1; $dup->execute([$wn, $wr['id']]) && $dup->fetchColumn(); $i++) $wn = $wr['name'] . ($i === 1 ? ' (restored)' : " (restored $i)");
+                db()->prepare('UPDATE workspaces SET deleted_at=0, name=?, updated_at=? WHERE id=?')->execute([$wn, time(), $wr['id']]);
+                db()->prepare('UPDATE nodes SET name=? WHERE id=?')->execute([$wn, $r['id']]); $name = $wn;
+                audit('WORKSPACE_RESTORED', $wn, 'success', null, $r['id']);
+            }
             audit('ITEM_RESTORED', $name, 'success', null, $r['id']); $n0++;
         }
         ok(['count' => $n0]);
@@ -1729,9 +1756,10 @@ function handleContent(string $action, array $body, array $U, array $S): never {
         $wsCount = 0; foreach (db()->query('SELECT root_id FROM workspaces WHERE deleted_at=0')->fetchAll(PDO::FETCH_COLUMN) as $root) { if (nodePerm(nodeRow($root)) >= 1) $wsCount++; }
         $rec = db()->prepare('SELECT n.*, r.ts AS opened FROM recent r JOIN nodes n ON n.id=r.node_id WHERE r.user_id=? AND n.deleted_at=0 ORDER BY r.ts DESC LIMIT 8'); $rec->execute([$U['id']]);
         $notes = db()->prepare('SELECT id,text,link,ts,seen FROM notifications WHERE user_id=? ORDER BY id DESC LIMIT 6'); $notes->execute([$U['id']]);
+        $upcoming = asgUpcoming(14, 8);
         ok(['myFiles' => (int)$own->fetchColumn(), 'sharedWithMe' => (int)$sh->fetchColumn(), 'sharedByMe' => (int)$byMe->fetchColumn(), 'collaborators' => (int)$collab->fetchColumn(),
             'pendingTasks' => (int)$tasks->fetchColumn(), 'workspaces' => $wsCount, 'myWorkflows' => $wfs->fetchAll(PDO::FETCH_KEY_PAIR),
-            'usedBytes' => usedBytes($U['id']), 'quotaBytes' => quotaBytes($U), 'activity' => $act,
+            'usedBytes' => usedBytes($U['id']), 'quotaBytes' => quotaBytes($U), 'activity' => $act, 'assignments' => $upcoming,
             'recent' => array_map(fn($r) => nodeOut($r) + ['openedAt' => iso((int)$r['opened'])], array_filter($rec->fetchAll(), fn($r) => nodePerm($r) >= 1)),
             'notifications' => array_map(fn($n) => ['id' => (int)$n['id'], 'text' => $n['text'], 'link' => $n['link'], 'ts' => iso((int)$n['ts']), 'seen' => (bool)$n['seen']], $notes->fetchAll())]);
     }
@@ -1789,7 +1817,58 @@ function handleContent(string $action, array $body, array $U, array $S): never {
         db()->prepare('UPDATE workspaces SET deleted_at=? WHERE id=?')->execute([$now, $w['id']]);
         db()->prepare('UPDATE nodes SET deleted_at=?, deleted_by=?, deleted_root=1 WHERE id=?')->execute([$now, $U['name'], $r['id']]);
         $u = db()->prepare('UPDATE nodes SET deleted_at=?, deleted_by=?, deleted_root=0 WHERE id=? AND deleted_at=0'); foreach (descendants($r['id']) as $d) $u->execute([$now, $U['name'], $d]);
-        audit('WORKSPACE_DELETED', $w['name'] . ' → recycle bin', 'success', null, $r['id']); ok();
+        $m = db()->prepare('SELECT user_id FROM shares WHERE node_id=? AND user_id<>?'); $m->execute([$r['id'], $U['id']]);
+        foreach ($m->fetchAll(PDO::FETCH_COLUMN) as $uid) notifyUser($uid, "{$U['name']} deleted the workspace “{$w['name']}”");
+        audit('WORKSPACE_DELETED', $w['name'] . ' → recycle bin', 'success', null, $r['id']); ok(['recycleDays' => (int)$S['recycleDays']]);
+    }
+
+    /* ── Assignment tracker (Course / School Assignments workspaces) ── */
+    case 'asg.list': {
+        [$w, $root] = asgWorkspace($body, 1);
+        $s = db()->prepare("SELECT * FROM assignments WHERE workspace_id=? ORDER BY CASE WHEN due_date='' THEN 1 ELSE 0 END, due_date, due_time, title COLLATE NOCASE"); $s->execute([$w['id']]);
+        $rows = $s->fetchAll();
+        $d = db()->prepare("SELECT id,name FROM nodes WHERE workspace_id=? AND type='file' AND deleted_at=0 ORDER BY name COLLATE NOCASE LIMIT 2000"); $d->execute([$w['id']]);
+        ok(['workspace' => wsOut($w), 'canEdit' => nodePerm($root) >= 3, 'items' => array_map('asgOut', $rows), 'summary' => asgSummary($rows),
+            'kinds' => ASG_KINDS, 'statuses' => ASG_STATUSES, 'priorities' => ASG_PRIORITIES, 'docs' => $d->fetchAll()]);
+    }
+    case 'asg.save': {
+        [$w, $root] = asgWorkspace($body, 3);
+        $title = trim(cleanStr($body['title'] ?? '', 200)); if ($title === '') fail('Enter the assignment title.');
+        $kind = in_array($body['kind'] ?? '', ASG_KINDS, true) ? $body['kind'] : 'Homework';
+        $status = in_array($body['status'] ?? '', ASG_STATUSES, true) ? $body['status'] : 'Not started';
+        $prio = in_array($body['priority'] ?? '', ASG_PRIORITIES, true) ? $body['priority'] : 'Normal';
+        $course = trim(cleanStr($body['course'] ?? '', 120));
+        $due = trim((string)($body['dueDate'] ?? ''));
+        if ($due !== '' && (!preg_match('/^(\d{4})-(\d{2})-(\d{2})$/', $due, $m) || !checkdate((int)$m[2], (int)$m[3], (int)$m[1]))) fail('Enter a valid due date.');
+        $time = trim((string)($body['dueTime'] ?? '')); if ($time !== '' && !preg_match('/^([01]\d|2[0-3]):[0-5]\d$/', $time)) fail('Enter a valid due time.');
+        $points = asgNum($body['points'] ?? null, 'Points earned', 100000); $max = asgNum($body['maxPoints'] ?? null, 'Points possible', 100000); $weight = asgNum($body['weight'] ?? null, 'Weight', 100);
+        if ($points !== null && !$max) fail('Enter the points possible as well as the points earned.');
+        $doc = cleanStr($body['docId'] ?? '', 40);
+        if ($doc !== '') { $n = nodeRow($doc); if (!$n || $n['type'] !== 'file' || $n['workspace_id'] !== $w['id']) fail('Choose a document from this workspace.'); }
+        $notes = trim(cleanStr($body['notes'] ?? '', 4000, true)); $now = time();
+        $id = cleanStr($body['id'] ?? '', 40);
+        if ($id !== '') {
+            $q = db()->prepare('SELECT * FROM assignments WHERE id=? AND workspace_id=?'); $q->execute([$id, $w['id']]); $old = $q->fetch();
+            if (!$old) fail('Assignment not found.', 404);
+            $sub = in_array($status, ASG_OPEN, true) ? 0 : ((int)$old['submitted_at'] ?: $now);
+            db()->prepare('UPDATE assignments SET title=?,kind=?,course=?,due_date=?,due_time=?,status=?,priority=?,points=?,max_points=?,weight=?,node_id=?,notes=?,submitted_at=?,updated_by=?,updated_at=? WHERE id=?')
+                ->execute([$title, $kind, $course, $due, $time, $status, $prio, $points, $max, $weight, $doc, $notes, $sub, $U['id'], $now, $id]);
+            audit('ASSIGNMENT_UPDATED', "$title — {$w['name']}" . ($old['status'] !== $status ? " (status {$old['status']} → $status)" : ''), 'success', null, $root['id']);
+        } else {
+            $c = db()->prepare('SELECT COUNT(*) FROM assignments WHERE workspace_id=?'); $c->execute([$w['id']]); if ((int)$c->fetchColumn() >= 2000) fail('This workspace has reached the limit of 2,000 assignments.');
+            $id = newId('as');
+            db()->prepare('INSERT INTO assignments(id,workspace_id,title,kind,course,due_date,due_time,status,priority,points,max_points,weight,node_id,notes,submitted_at,created_by,created_at,updated_by,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)')
+                ->execute([$id, $w['id'], $title, $kind, $course, $due, $time, $status, $prio, $points, $max, $weight, $doc, $notes, in_array($status, ASG_OPEN, true) ? 0 : $now, $U['id'], $now, $U['id'], $now]);
+            audit('ASSIGNMENT_ADDED', "$title — {$w['name']}" . ($due ? " (due $due)" : ''), 'success', null, $root['id']);
+        }
+        ok(['id' => $id]);
+    }
+    case 'asg.delete': {
+        [$w, $root] = asgWorkspace($body, 3);
+        $q = db()->prepare('SELECT * FROM assignments WHERE id=? AND workspace_id=?'); $q->execute([cleanStr($body['id'] ?? '', 40), $w['id']]); $a = $q->fetch();
+        if (!$a) fail('Assignment not found.', 404);
+        db()->prepare('DELETE FROM assignments WHERE id=?')->execute([$a['id']]);
+        audit('ASSIGNMENT_DELETED', "{$a['title']} — {$w['name']}", 'success', null, $root['id']); ok();
     }
 
     /* ── Workflows: approval, review, digital signature ── */
@@ -1921,7 +2000,70 @@ function wsOut(array $w): array {
     return ['id' => $w['id'], 'name' => $w['name'], 'scenario' => $w['scenario'], 'scenarioLabel' => SCENARIOS[$w['scenario']]['label'] ?? $w['scenario'],
         'icon' => SCENARIOS[$w['scenario']]['icon'] ?? '🗂️', 'refLabel' => SCENARIOS[$w['scenario']]['ref'] ?? 'Reference', 'reference' => $w['reference'],
         'description' => $w['description'], 'status' => $w['status'], 'rootId' => $w['root_id'], 'owner' => userName($w['owner_id']), 'members' => (int)$m->fetchColumn() + 1,
-        'files' => (int)$f->fetchColumn(), 'perm' => $r ? nodePerm($r) : 0, 'classification' => $r['classification'] ?? '', 'createdAt' => iso((int)$w['created_at']), 'updatedAt' => iso((int)$w['updated_at'])];
+        'files' => (int)$f->fetchColumn(), 'perm' => $r ? nodePerm($r) : 0, 'classification' => $r['classification'] ?? '', 'createdAt' => iso((int)$w['created_at']), 'updatedAt' => iso((int)$w['updated_at'])]
+        + (($t = SCENARIOS[$w['scenario']]['tracker'] ?? '') === 'assignments' ? ['tracker' => $t, 'assignments' => asgCounts($w['id'])] : ['tracker' => '']);
+}
+/* ── Assignment tracker helpers ── */
+function asgToday(): string { return $GLOBALS['FSN_TODAY'] ?? gmdate('Y-m-d'); }
+function asgWorkspace(array $body, int $need): array {
+    $w = workspaceRow(cleanStr($body['wsId'] ?? '', 40));
+    if (!$w || $w['deleted_at']) fail('Workspace not found.', 404);
+    if ((SCENARIOS[$w['scenario']]['tracker'] ?? '') !== 'assignments') fail('This workspace does not track assignments.');
+    return [$w, loadNode($w['root_id'], $need, 'Workspace')];
+}
+function asgNum(mixed $v, string $label, float $max): ?float {
+    if ($v === null || $v === '') return null;
+    if (!is_numeric($v)) fail("$label must be a number.");
+    $f = (float)$v; if ($f < 0 || $f > $max) fail("$label must be between 0 and " . (int)$max . '.');
+    return round($f, 2);
+}
+function asgOverdue(array $a): bool { return in_array($a['status'], ASG_OPEN, true) && $a['due_date'] !== '' && $a['due_date'] < asgToday(); }
+function asgOut(array $a): array {
+    $doc = $a['node_id'] !== '' ? nodeRow($a['node_id']) : null;
+    $pts = $a['points'] === null ? null : (float)$a['points']; $max = $a['max_points'] === null ? null : (float)$a['max_points'];
+    return ['id' => $a['id'], 'title' => $a['title'], 'kind' => $a['kind'], 'course' => $a['course'], 'dueDate' => $a['due_date'], 'dueTime' => $a['due_time'],
+        'status' => $a['status'], 'priority' => $a['priority'], 'points' => $pts, 'maxPoints' => $max, 'weight' => $a['weight'] === null ? null : (float)$a['weight'],
+        'pct' => $pts !== null && $max ? round($pts / $max * 100, 1) : null, 'docId' => $doc ? $doc['id'] : '', 'docName' => $doc ? $doc['name'] : '',
+        'notes' => $a['notes'], 'overdue' => asgOverdue($a), 'submittedAt' => iso((int)$a['submitted_at']), 'updatedAt' => iso((int)$a['updated_at']), 'updatedBy' => userName($a['updated_by'])];
+}
+/** Totals and current grade. Grade = weighted average of graded items when weights are set, otherwise total points earned ÷ possible. */
+function asgSummary(array $rows): array {
+    $today = asgToday(); $week = date('Y-m-d', strtotime($today . ' +7 days'));
+    $o = ['total' => count($rows), 'open' => 0, 'overdue' => 0, 'dueSoon' => 0, 'submitted' => 0, 'graded' => 0, 'grade' => null, 'earned' => 0.0, 'possible' => 0.0];
+    $wSum = 0.0; $wPct = 0.0; $n = 0;
+    foreach ($rows as $a) {
+        $open = in_array($a['status'], ASG_OPEN, true);
+        if ($open) { $o['open']++; if (asgOverdue($a)) $o['overdue']++; elseif ($a['due_date'] !== '' && $a['due_date'] <= $week) $o['dueSoon']++; }
+        if ($a['status'] === 'Submitted') $o['submitted']++;
+        if ($a['status'] === 'Graded') {
+            $o['graded']++;
+            if ($a['points'] !== null && (float)$a['max_points'] > 0) {
+                $n++; $o['earned'] += (float)$a['points']; $o['possible'] += (float)$a['max_points'];
+                if ((float)$a['weight'] > 0) { $wSum += (float)$a['weight']; $wPct += (float)$a['points'] / (float)$a['max_points'] * 100 * (float)$a['weight']; }
+            }
+        }
+    }
+    if ($wSum > 0) { $o['grade'] = round($wPct / $wSum, 1); $o['gradeBasis'] = 'weighted'; }
+    elseif ($n && $o['possible'] > 0) { $o['grade'] = round($o['earned'] / $o['possible'] * 100, 1); $o['gradeBasis'] = 'points'; }
+    return $o;
+}
+function asgCounts(string $wsId): array {
+    $s = db()->prepare('SELECT * FROM assignments WHERE workspace_id=?'); $s->execute([$wsId]); $sum = asgSummary($s->fetchAll());
+    return ['total' => $sum['total'], 'open' => $sum['open'], 'overdue' => $sum['overdue'], 'dueSoon' => $sum['dueSoon'], 'grade' => $sum['grade']];
+}
+/** Open assignments that are overdue or due within $days, across every assignment workspace the user can see. */
+function asgUpcoming(int $days, int $limit): array {
+    $types = array_keys(array_filter(SCENARIOS, fn($s) => ($s['tracker'] ?? '') === 'assignments')); if (!$types) return [];
+    $horizon = date('Y-m-d', strtotime(asgToday() . " +$days days")); $out = [];
+    $ws = db()->prepare('SELECT * FROM workspaces WHERE deleted_at=0 AND scenario IN (' . implode(',', array_fill(0, count($types), '?')) . ')'); $ws->execute($types);
+    $q = db()->prepare("SELECT * FROM assignments WHERE workspace_id=? AND status IN ('Not started','In progress') AND due_date<>'' AND due_date<=? ORDER BY due_date, due_time LIMIT 50");
+    foreach ($ws->fetchAll() as $w) {
+        if (nodePerm(nodeRow($w['root_id'])) < 1) continue;
+        $q->execute([$w['id'], $horizon]);
+        foreach ($q->fetchAll() as $a) $out[] = asgOut($a) + ['wsId' => $w['id'], 'wsName' => $w['name'], 'icon' => SCENARIOS[$w['scenario']]['icon']];
+    }
+    usort($out, fn($a, $b) => strcmp($a['dueDate'] . $a['dueTime'], $b['dueDate'] . $b['dueTime']));
+    return array_slice($out, 0, $limit);
 }
 function wfOut(array $wf): array {
     $t = db()->prepare('SELECT * FROM tasks WHERE workflow_id=? ORDER BY step'); $t->execute([$wf['id']]);
@@ -2694,6 +2836,8 @@ mark{background:#fff3a3;padding:0 1px}
 .ws-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:14px}
 .ws-card{border:1px solid var(--line);border-radius:10px;padding:14px;cursor:pointer;background:#fff;transition:.15s;text-align:left}
 .ws-card:hover{border-color:var(--primary);box-shadow:var(--shadow)}
+.ws-card-wrap{position:relative}.ws-card-wrap>.ws-card{width:100%;height:100%}.ws-more{position:absolute;top:8px;right:8px;font-size:18px;line-height:1}
+.btn-danger-ghost{color:var(--danger)}.btn-danger-ghost:hover{background:#fdecea;border-color:#f3b9b4}
 .ws-card .wi{font-size:26px}.ws-card h4{font-size:15.5px;margin:4px 0 2px}.ws-card dl{display:grid;grid-template-columns:auto 1fr;gap:2px 10px;font-size:12px;color:var(--muted);margin-top:8px}
 .ws-card dt{font-weight:700}
 .ws-banner{display:flex;gap:14px;align-items:center;background:linear-gradient(120deg,#eef5ff,#f6f3ff);border:1px solid #d9e3f5;border-radius:10px;padding:12px 14px;margin-bottom:14px;flex-wrap:wrap}
@@ -2748,6 +2892,9 @@ code.secret{display:inline-block;font:600 14px/1.4 ui-monospace,Consolas,monospa
 .demo-box{border:2px dashed #e0a100;background:#fffaf0;border-radius:10px;padding:10px 12px;margin-bottom:12px}
 .demo-tag{display:inline-block;background:#b42318;color:#fff;font-size:11px;font-weight:800;padding:2px 9px;border-radius:99px;margin-bottom:6px}
 .pill{display:inline-block;font-size:10.5px;font-weight:800;padding:2px 7px;border-radius:99px;background:#eef1f5;color:var(--muted);margin:0 3px 3px 0;text-transform:uppercase}
+.due-rel{font-size:11.5px;font-weight:700;color:var(--muted)}.due-rel.warn{color:#8a5000}.due-rel.bad{color:var(--danger)}
+.asg-table tr.late td{background:#fff6f5}.asg-table tr.late:hover td{background:#fdeceb}.asg-table select.asg-status{width:auto;padding:3px 6px;font-size:12.5px}
+.stat-card.on{box-shadow:0 0 0 2px var(--primary) inset}
 .pill.ok{background:#e7f6ec;color:var(--success)}.pill.warn{background:#fff4e0;color:#8a5000}.pill.bad{background:#fdecea;color:var(--danger)}
 .mini td,.mini th{font-size:12.5px;padding:6px 7px}.mini select,.mini input{padding:4px 6px;width:auto}
 .audit-wrap{max-height:52vh;overflow:auto}.row-fail td{background:#fff6f5}
@@ -2869,7 +3016,7 @@ footer.app{text-align:center;color:var(--muted);font-size:11.5px;padding:16px}
       </aside>
       <main class="main-content" id="view" tabindex="-1" aria-live="polite"></main>
     </div>
-    <footer class="app">FileShareNow v1.1 • Secure multi-user content workspace (PHP / SQLite, AES-256-GCM encrypted at rest) • Developed by John H. Hinson III, PhD</footer>
+    <footer class="app">FileShareNow v1.2 • Secure multi-user content workspace (PHP / SQLite, AES-256-GCM encrypted at rest) • Developed by John H. Hinson III, PhD</footer>
   </div>
 </div>
 
@@ -2892,7 +3039,7 @@ var qrcode=function(){var t=function(t,r){var e=t,n=g[r],o=null,i=0,a=null,u=[],
 
 --FSN-ASSET:app.js--
 /* ═══════════════════════════════════════════════════
-   FileShareNow v1.1 — client
+   FileShareNow v1.2 — client
    Security layer carried over from ProposalGatewayHub-FED.
    All rendering uses DOM APIs (textContent), never HTML strings from data.
    ═══════════════════════════════════════════════════ */
@@ -2913,9 +3060,10 @@ function svgIcon(paths){const ns='http://www.w3.org/2000/svg',s=document.createE
 /* ── Server API ── */
 let CSRF=document.querySelector('meta[name="csrf-token"]').content;
 const API='?api=1';
+const localDay=(d=new Date())=>d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0');
 class ApiError extends Error{constructor(m,s,d){super(m);this.status=s;this.data=d||{}}}
 async function api(action,params={},opts={}){
-  let r;try{r=await fetch(API,{method:'POST',credentials:'same-origin',cache:'no-store',headers:{'Content-Type':'application/json','X-CSRF-Token':CSRF},body:JSON.stringify({action,...params})})}
+  let r;try{r=await fetch(API,{method:'POST',credentials:'same-origin',cache:'no-store',headers:{'Content-Type':'application/json','X-CSRF-Token':CSRF},body:JSON.stringify({action,today:localDay(),...params})})}
   catch(e){throw new ApiError('Cannot reach the server. Check your connection.',0)}
   let d;try{d=await r.json()}catch(e){throw new ApiError('Server error ('+r.status+').',r.status)}
   if(d&&d.csrf)CSRF=d.csrf;
@@ -3032,7 +3180,7 @@ function openDialog({title,fields=[],body=null,submit='Save',danger=false,wide=f
       else if(f.type==='textarea')inp=el('textarea',{id,maxlength:String(f.max||5000)});
       else if(f.type==='checkbox')inp=el('input',{id,type:'checkbox',checked:!!f.value});
       else inp=el('input',{id,type:f.type||'text',maxlength:String(f.max||300)});
-      inp.name=f.name;if(f.required)inp.required=true;if(f.min!=null)inp.min=f.min;if(f.maxv!=null)inp.max=f.maxv;if(f.placeholder)inp.placeholder=f.placeholder;
+      inp.name=f.name;if(f.required)inp.required=true;if(f.min!=null)inp.min=f.min;if(f.step!=null)inp.step=f.step;if(f.maxv!=null)inp.max=f.maxv;if(f.placeholder)inp.placeholder=f.placeholder;
       if(f.type==='checkbox'){grid.append(el('label',{class:'check-row',style:'grid-column:1/-1'},inp,el('span',{text:f.label})));return}
       if(f.type!=='select'&&f.value!=null)inp.value=f.value;
       const w=el('div',{class:'field',style:f.full?'grid-column:1/-1':null},el('label',{for:id,text:f.label+(f.required?' *':'')}),inp);
@@ -3063,9 +3211,9 @@ function parseHash(){const h=location.hash.replace(/^#\/?/,'');const [v,...rest]
 function go(h){if(location.hash==='#/'+h)navigate();else location.hash='#/'+h}
 async function navigate(){
   if(!ACTIVE)return;closeMenu();route=parseHash();sel.clear();filterText='';
-  $$('.nav-item[data-view]').forEach(a=>a.classList.toggle('active',a.dataset.view===route.view||(route.view==='folder'&&a.dataset.view==='files')));
+  $$('.nav-item[data-view]').forEach(a=>a.classList.toggle('active',a.dataset.view===route.view||(route.view==='folder'&&a.dataset.view==='files')||(route.view==='assignments'&&a.dataset.view==='workspaces')));
   const v=$('#view');v.textContent='';
-  const R={item:async v=>{v.append(el('p',{class:'muted',text:'Opening…'}));await openNode(route.arg)},dashboard:viewDashboard,files:viewFiles,folder:viewFiles,workspaces:viewWorkspaces,shared:viewShared,favorites:viewFavorites,recent:viewRecent,tasks:viewTasks,recycle:viewRecycle,search:viewSearch,admin:viewAdmin};
+  const R={item:async v=>{v.append(el('p',{class:'muted',text:'Opening…'}));await openNode(route.arg)},dashboard:viewDashboard,files:viewFiles,folder:viewFiles,workspaces:viewWorkspaces,assignments:viewAssignments,shared:viewShared,favorites:viewFavorites,recent:viewRecent,tasks:viewTasks,recycle:viewRecycle,search:viewSearch,admin:viewAdmin};
   const fn=R[route.view]||viewDashboard;reloadView=async()=>{const y=scrollY;v.textContent='';try{await fn(v)}catch(e){oops(e)}scrollTo(0,y)};
   try{await fn(v)}catch(e){if(e.status!==401&&e.status!==423){v.append(el('div',{class:'empty'},el('div',{class:'big',text:'⚠️'}),el('b',{text:'This page could not be loaded'}),el('p',{text:e.message})),el('div',{class:'row',style:'justify-content:center'},el('a',{class:'btn',href:'#/files',text:'Go to My Files'})))}}
   ping();
@@ -3074,7 +3222,7 @@ function pageHead(v,title,sub,actions){const h=el('div',{class:'action-bar'},el(
 function updateQuota(d){if(d.quotaBytes==null)return;{const pct=d.quotaBytes?Math.min(100,d.usedBytes/d.quotaBytes*100):0;const b=$('#quotaBar');b.firstChild.style.width=pct.toFixed(1)+'%';b.className='bar'+(pct>90?' bad':pct>75?' warn':'');$('#quotaText').textContent=`${fmtSize(d.usedBytes)} of ${fmtSize(d.quotaBytes)} used`}}
 
 /* ════════════ DASHBOARD ════════════ */
-const EVENT_TEXT={FILE_UPLOADED:['⬆️','uploaded'],FILE_NEW_VERSION:['🔄','uploaded a new version of'],FILE_EDITED:['✏️','edited'],FILE_CREATED:['🆕','created'],FILE_DOWNLOADED:['⬇️','downloaded'],FILE_VIEWED:['👁️','viewed'],
+const EVENT_TEXT={ASSIGNMENT_ADDED:['📚','added the assignment'],ASSIGNMENT_UPDATED:['📚','updated the assignment'],ASSIGNMENT_DELETED:['🗑️','deleted the assignment'],FILE_UPLOADED:['⬆️','uploaded'],FILE_NEW_VERSION:['🔄','uploaded a new version of'],FILE_EDITED:['✏️','edited'],FILE_CREATED:['🆕','created'],FILE_DOWNLOADED:['⬇️','downloaded'],FILE_VIEWED:['👁️','viewed'],
   ITEM_RENAMED:['✏️','renamed'],ITEM_MOVED:['📦','moved'],ITEM_COPIED:['📑','copied'],ITEM_DELETED:['🗑️','deleted'],ITEM_RESTORED:['♻️','restored'],FOLDER_CREATED:['📁','created folder'],
   SHARE_GRANTED:['🤝','shared'],SHARE_REMOVED:['🚫','removed sharing on'],LINK_CREATED:['🔗','created a public link for'],LINK_REVOKED:['⛔','turned off a link for'],LINK_DOWNLOADED:['🌐','(external) downloaded'],LINK_OPENED:['🌐','(external) opened'],
   COMMENT_ADDED:['💬','commented on'],WORKFLOW_STARTED:['🔁','started a workflow on'],WORKFLOW_COMPLETED:['✅','completed a workflow on'],DOCUMENT_SIGNED:['✍️','signed'],TASK_APPROVED:['✅','approved'],TASK_REJECTED:['❌','rejected'],TASK_REVIEWED:['📋','reviewed'],
@@ -3094,6 +3242,11 @@ async function viewDashboard(v){
   const rec=el('div',{class:'panel'},el('h3',{},'Recently opened',el('a',{href:'#/recent',class:'tiny',text:'See all'})));
   if(!d.recent.length)rec.append(el('p',{class:'muted small',text:'Nothing opened yet.'}));
   d.recent.forEach(it=>rec.append(el('div',{class:'activity-item',style:'cursor:pointer',onclick:()=>openNode(it.id,it.type)},el('div',{class:'activity-icon',text:fileIcon(it)}),el('div',{style:'min-width:0'},el('div',{class:'activity-text',style:'font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap',text:it.name}),el('div',{class:'activity-time',text:fmtRel(it.openedAt)})))));
+  if(d.assignments&&d.assignments.length){const ap=el('div',{class:'panel'},el('h3',{},'Upcoming assignments',el('span',{class:'tiny muted',text:'Next 14 days and overdue'})));
+    d.assignments.forEach(a=>{const di=dueInfo(a);ap.append(el('div',{class:'activity-item',style:'cursor:pointer',onclick:()=>go('assignments/'+a.wsId)},el('div',{class:'activity-icon',text:a.icon||'🎓'}),
+      el('div',{style:'min-width:0;flex:1'},el('div',{class:'activity-text',style:'font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap',text:a.title}),
+        el('div',{class:'activity-time'},(a.course||a.wsName)+' · '+di.text+' ',el('span',{class:'due-rel '+di.cls,text:di.rel})))))});
+    right.append(ap)}
   right.append(rec);
   const nt=el('div',{class:'panel'},el('h3',{},'Notifications',el('button',{class:'btn btn-sm',onclick:showNotifications},'Open')));
   if(!d.notifications.length)nt.append(el('p',{class:'muted small',text:'You are all caught up.'}));
@@ -3132,7 +3285,10 @@ async function viewFiles(v){
 }
 function wsBanner(w){const b=el('div',{class:'ws-banner'},el('div',{class:'wi',text:w.icon}),el('div',{class:'wb'},el('b',{text:w.name}),el('div',{class:'tiny muted',text:w.scenarioLabel+' workspace'+(w.description?' — '+w.description:'')}),
   el('dl',{},el('div',{},el('dt',{text:w.refLabel+':'}),el('dd',{text:w.reference||'—'})),el('div',{},el('dt',{text:'Status:'}),el('dd',{text:w.status})),el('div',{},el('dt',{text:'Owner:'}),el('dd',{text:w.owner})),el('div',{},el('dt',{text:'Members:'}),el('dd',{text:String(w.members)})),el('div',{},el('dt',{text:'Documents:'}),el('dd',{text:String(w.files)})))));
-  if(w.perm>=4)b.append(el('div',{class:'row'},el('button',{class:'btn btn-sm',onclick:()=>openDetails(w.rootId,'share')},'👥 Members'),el('button',{class:'btn btn-sm',onclick:()=>editWorkspace(w)},'Edit')));
+  const acts=[];
+  if(w.tracker==='assignments'){const c=w.assignments||{};acts.push(el('button',{class:'btn btn-sm btn-primary',onclick:()=>go('assignments/'+w.id)},'📚 Assignments'+(c.open?` (${c.open} open${c.overdue?', '+c.overdue+' overdue':''})`:'')))}
+  if(w.perm>=4)acts.push(el('button',{class:'btn btn-sm',onclick:()=>openDetails(w.rootId,'share')},'👥 Members'),el('button',{class:'btn btn-sm',onclick:()=>editWorkspace(w)},'Edit'),el('button',{class:'btn btn-sm btn-danger-ghost',onclick:()=>deleteWorkspace(w)},'🗑 Delete'));
+  if(acts.length)b.append(el('div',{class:'row'},...acts));
   return b}
 function filterBox(){const i=el('input',{type:'search',placeholder:'Filter this view',value:filterText,'aria-label':'Filter items'});i.oninput=()=>{filterText=i.value;renderItems()};return el('div',{class:'filter-box'},svgIcon(['M11 19a8 8 0 1 0 0-16 8 8 0 0 0 0 16z','M21 21l-4.35-4.35']),i)}
 function viewToggle(){const g=el('button',{class:'view-btn'+(viewMode==='grid'?' active':''),title:'Grid view','aria-label':'Grid view',onclick:()=>{viewMode='grid';lsSet('fsn.view','grid');renderItems();refreshToggle()}},svgIcon(['M3 3h7v7H3z','M14 3h7v7h-7z','M14 14h7v7h-7z','M3 14h7v7H3z']));
@@ -3424,11 +3580,12 @@ async function viewSearch(v){const q=route.q.get('q')||'',content=route.q.get('c
 /* ── Workspaces (business workspaces from business scenarios) ── */
 async function viewWorkspaces(v){const d=await api('ws.list');
   pageHead(v,'Business workspaces','Governed workspaces that group the content, people, and tasks for a project, case, contract, or customer.',[can('createWorkspace')?el('button',{class:'btn btn-primary',onclick:newWorkspace},'+ New workspace'):null]);
-  if(!d.items.length){v.append(el('div',{class:'empty'},el('div',{class:'big',text:'🗂️'}),el('b',{text:'No workspaces yet'}),el('p',{text:can('createWorkspace')?'Create one from a business scenario: Project, Sales Opportunity, Contract, Employee File, Customer Case, or Proposal.':'You will see workspaces here when someone adds you to one.'})));return}
+  if(!d.items.length){v.append(el('div',{class:'empty'},el('div',{class:'big',text:'🗂️'}),el('b',{text:'No workspaces yet'}),el('p',{text:can('createWorkspace')?'Create one from a business scenario: Project, Sales Opportunity, Contract, Employee File, Customer Case, Proposal, or Course / School Assignments.':'You will see workspaces here when someone adds you to one.'})));return}
   const q=el('input',{class:'inp',placeholder:'Filter workspaces','aria-label':'Filter workspaces',style:'max-width:320px;margin-bottom:12px'});v.append(q);
   const g=el('div',{class:'ws-grid'});v.append(g);
-  const draw=()=>{g.textContent='';d.items.filter(w=>!q.value||[w.name,w.reference,w.scenarioLabel,w.status].join(' ').toLowerCase().includes(q.value.toLowerCase())).forEach(w=>g.append(el('button',{type:'button',class:'ws-card',onclick:()=>go('folder/'+w.rootId)},el('div',{class:'wi',text:w.icon}),el('h4',{text:w.name}),
-    el('div',{class:'tiny muted',text:w.scenarioLabel}),el('dl',{},el('dt',{text:w.refLabel}),el('dd',{text:w.reference||'—'}),el('dt',{text:'Status'}),el('dd',{text:w.status}),el('dt',{text:'Owner'}),el('dd',{text:w.owner}),el('dt',{text:'Members'}),el('dd',{text:String(w.members)}),el('dt',{text:'Documents'}),el('dd',{text:String(w.files)})))))};
+  const draw=()=>{g.textContent='';d.items.filter(w=>!q.value||[w.name,w.reference,w.scenarioLabel,w.status].join(' ').toLowerCase().includes(q.value.toLowerCase())).forEach(w=>g.append(wsCardWrap(w,el('button',{type:'button',class:'ws-card',onclick:()=>go('folder/'+w.rootId)},el('div',{class:'wi',text:w.icon}),el('h4',{text:w.name}),
+    el('div',{class:'tiny muted',text:w.scenarioLabel}),el('dl',{},el('dt',{text:w.refLabel}),el('dd',{text:w.reference||'—'}),el('dt',{text:'Status'}),el('dd',{text:w.status}),el('dt',{text:'Owner'}),el('dd',{text:w.owner}),el('dt',{text:'Members'}),el('dd',{text:String(w.members)}),el('dt',{text:'Documents'}),el('dd',{text:String(w.files)}),
+    w.tracker==='assignments'?el('dt',{text:'Assignments'}):null,w.tracker==='assignments'?el('dd',{text:`${w.assignments.open} open`+(w.assignments.overdue?` · ${w.assignments.overdue} overdue`:'')+(w.assignments.grade!=null?` · ${w.assignments.grade}%`:''),style:w.assignments.overdue?'color:var(--danger);font-weight:700':null}):null)))))};
   q.oninput=draw;draw()}
 async function newWorkspace(){if(!can('createWorkspace'))return;let dir;try{dir=await api('directory.users')}catch(e){return oops(e)}
   let scen='project';const sg=el('div',{class:'scen-grid'});const drawS=()=>{sg.textContent='';Object.entries(SCENARIOS).forEach(([k,s])=>sg.append(el('button',{type:'button',class:'scen'+(k===scen?' on':''),onclick:()=>{scen=k;drawS();$('label[for=dlg_reference]').textContent=SCENARIOS[k].ref}},el('span',{text:s.icon}),s.label)))};drawS();
@@ -3441,9 +3598,92 @@ async function newWorkspace(){if(!can('createWorkspace'))return;let dir;try{dir=
     onSubmit:async(v,form)=>{const r=await api('ws.create',{scenario:scen,name:v.name,reference:v.reference,classification:v.classification,description:v.description,members});toast('Workspace created.');go('folder/'+r.rootId)}});
   const dlg=$('#dlgCard form');if(dlg){const anchor=dlg.querySelector('.msg');dlg.insertBefore(el('div',{class:'field'},el('label',{text:'Members (Editors by default)'}),pick,ml),anchor)}
   await pr}
+function wsCardWrap(w,card){if(w.perm<4&&w.tracker!=='assignments')return card;
+  const more=el('button',{type:'button',class:'icon-btn ws-more','aria-label':'Actions for '+w.name,text:'⋯',onclick:e=>{e.stopPropagation();showMenu(e.currentTarget,[
+    {icon:'📂',label:'Open',act:()=>go('folder/'+w.rootId)},w.tracker==='assignments'?{icon:'📚',label:'Assignments',act:()=>go('assignments/'+w.id)}:null,
+    w.perm>=4?{icon:'✏️',label:'Edit',act:()=>editWorkspace(w)}:null,w.perm>=4?'-':null,w.perm>=4?{icon:'🗑️',label:'Delete workspace',danger:true,act:()=>deleteWorkspace(w)}:null])}});
+  return el('div',{class:'ws-card-wrap'},card,more)}
+async function deleteWorkspace(w){if(w.perm<4)return;
+  const parts=[w.files+' document'+(w.files===1?'':'s')];if(w.tracker==='assignments'&&w.assignments)parts.push(w.assignments.total+' assignment'+(w.assignments.total===1?'':'s'));if(w.members>1)parts.push((w.members-1)+' other member'+(w.members===2?'':'s'));
+  const body=el('div',{},el('p',{text:`“${w.name}” and everything in it (${parts.join(', ')}) will move to the recycle bin. Members lose access right away.`}),
+    el('p',{class:'small muted',text:`You or an administrator can restore it from the Recycle bin within ${settings.recycleDays||93} days; after that it is permanently deleted. Items under legal hold or retention block deletion.`}));
+  await openDialog({title:'Delete workspace',danger:true,submit:'Delete workspace',body,fields:[{name:'confirm',label:'Type the workspace name to confirm',required:true,full:1,max:200,placeholder:w.name}],
+    onSubmit:async v=>{if(v.confirm.trim().toLowerCase()!==w.name.toLowerCase())throw new Error('The name does not match. Type “'+w.name+'” to confirm.');
+      await api('ws.delete',{id:w.id});toast('Workspace moved to the recycle bin.');go('workspaces')}})}
 async function editWorkspace(w){await openDialog({title:'Edit workspace — '+w.name,submit:'Save',fields:[{name:'reference',label:w.refLabel,value:w.reference,max:120},{name:'status',label:'Status',type:'select',options:['Active','On hold','Closed','Archived'].map(s=>[s,s]),value:w.status},{name:'description',label:'Description',type:'textarea',full:1,value:w.description,max:2000}],
   onSubmit:async v=>{await api('ws.update',{id:w.id,...v});toast('Workspace updated.');reloadView()}});
 }
+
+/* ── Assignment tracker (Course / School Assignments workspaces) ── */
+function fmtTime(t){const[h,m]=t.split(':').map(Number);return new Date(2000,0,1,h,m).toLocaleTimeString(undefined,{hour:'numeric',minute:'2-digit'})}
+const asgOpen=a=>a.status==='Not started'||a.status==='In progress';
+function dueInfo(a){if(!a.dueDate)return{text:'No due date',rel:'',cls:'',days:null};
+  const[y,m,d]=a.dueDate.split('-').map(Number);const due=new Date(y,m-1,d);const t=new Date();t.setHours(0,0,0,0);const days=Math.round((due-t)/86400000);
+  const text=due.toLocaleDateString(undefined,{weekday:'short',month:'short',day:'numeric',year:due.getFullYear()!==t.getFullYear()?'numeric':undefined})+(a.dueTime?' · '+fmtTime(a.dueTime):'');
+  let rel='',cls='';if(asgOpen(a)){rel=days<0?(days===-1?'1 day late':-days+' days late'):days===0?'Due today':days===1?'Due tomorrow':'In '+days+' days';cls=days<0?'bad':days<=2?'warn':''}
+  return{text,rel,cls,days}}
+function letterGrade(p){return p==null?'':p>=93?'A':p>=90?'A-':p>=87?'B+':p>=83?'B':p>=80?'B-':p>=77?'C+':p>=73?'C':p>=70?'C-':p>=67?'D+':p>=60?'D':'F'}
+const ASG_PILL={'Not started':'','In progress':'warn','Submitted':'ok','Graded':'ok','Excused':''};
+const asgFields=a=>({id:a.id,title:a.title,kind:a.kind,course:a.course,dueDate:a.dueDate,dueTime:a.dueTime,status:a.status,priority:a.priority,points:a.points??'',maxPoints:a.maxPoints??'',weight:a.weight??'',docId:a.docId,notes:a.notes});
+let asgFilter='open';
+async function viewAssignments(v){
+  const wsId=route.arg;const d=await api('asg.list',{wsId});const w=d.workspace,s=d.summary;
+  pageHead(v,w.icon+' '+w.name,'Assignment tracker'+(w.reference?' — '+w.reference:''),[el('button',{class:'btn',onclick:()=>go('folder/'+w.rootId)},'📁 Course files'),
+    d.items.length?el('button',{class:'btn',onclick:()=>asgCsv(d)},'⬇ Export CSV'):null,d.canEdit?el('button',{class:'btn btn-primary',onclick:()=>editAssignment(d,null)},'+ Add assignment'):null]);
+  let setFilter=()=>{};
+  const stat=(val,label,cls,f)=>el('button',{type:'button',class:'stat-card '+(cls||'')+(f===asgFilter?' on':''),'data-f':f,onclick:()=>setFilter(f)},el('div',{class:'stat-value',text:String(val)}),el('div',{class:'stat-label',text:label}));
+  v.append(el('div',{class:'stats-grid'},stat(s.open,'Open','', 'open'),stat(s.dueSoon,'Due in the next 7 days',s.dueSoon?'c-amber':'','soon'),stat(s.overdue,'Overdue',s.overdue?'c-red':'','overdue'),
+    stat(s.submitted,'Submitted, awaiting grade','c-purple','submitted'),stat(s.graded,'Graded','c-green','graded'),
+    el('div',{class:'stat-card c-green',style:'cursor:default'},el('div',{class:'stat-value',text:s.grade==null?'—':s.grade+'%'+(letterGrade(s.grade)?' '+letterGrade(s.grade):'')}),
+      el('div',{class:'stat-label',text:s.grade==null?'Current grade (no graded work yet)':'Current grade'+(s.gradeBasis==='weighted'?' (weighted)':` (${+s.earned.toFixed(2)} / ${+s.possible.toFixed(2)} pts)`)}))));
+  if(!d.items.length){v.append(el('div',{class:'empty'},el('div',{class:'big',text:'📚'}),el('b',{text:'No assignments yet'}),el('p',{text:d.canEdit?'Add homework, papers, projects, quizzes, and exams with their due dates. Overdue work is flagged, and grades roll up into a running course grade.':'Assignments will appear here when a workspace editor adds them.'}),
+    d.canEdit?el('button',{class:'btn btn-primary',onclick:()=>editAssignment(d,null)},'+ Add the first assignment'):null));return}
+  const sel=el('select',{class:'inp',style:'width:auto','aria-label':'Show'});[['open','Open'],['soon','Due in the next 7 days'],['overdue','Overdue'],['submitted','Submitted'],['graded','Graded'],['all','All assignments']].forEach(([k,l])=>sel.add(new Option(l,k,false,k===asgFilter)));
+  const kind=el('select',{class:'inp',style:'width:auto','aria-label':'Type'});kind.add(new Option('All types',''));d.kinds.forEach(k=>kind.add(new Option(k,k)));
+  const q=el('input',{class:'inp',type:'search',placeholder:'Filter assignments','aria-label':'Filter assignments',style:'max-width:260px'});
+  v.append(el('div',{class:'row',style:'margin-bottom:10px'},sel,kind,q));
+  const host=el('div');v.append(host);
+  const match=a=>{const di=dueInfo(a);switch(asgFilter){case'open':return asgOpen(a);case'soon':return asgOpen(a)&&di.days!=null&&di.days>=0&&di.days<=7;case'overdue':return asgOpen(a)&&di.days!=null&&di.days<0;case'submitted':return a.status==='Submitted';case'graded':return a.status==='Graded';default:return true}};
+  setFilter=f=>{asgFilter=f;sel.value=f;draw()};
+  function draw(){host.textContent='';$$('.stats-grid .stat-card',v).forEach(c=>c.classList.toggle('on',c.dataset.f===asgFilter));
+    const rows=d.items.filter(a=>match(a)&&(!kind.value||a.kind===kind.value)&&(!q.value||[a.title,a.course,a.kind,a.notes,a.docName].join(' ').toLowerCase().includes(q.value.toLowerCase())));
+    if(!rows.length){host.append(el('p',{class:'muted small',style:'padding:14px 4px',text:'No assignments match this view.'}));return}
+    const t=el('table',{class:'list asg-table'},el('thead',{},el('tr',{},el('th',{text:'Due'}),el('th',{text:'Assignment'}),el('th',{class:'hide-sm',text:'Type'}),el('th',{text:'Status'}),el('th',{class:'num',text:'Grade'}),el('th',{class:'num hide-sm',text:'Weight'}),el('th',{class:'hide-sm',text:'Document'}),el('th',{class:'ic'}))));const tb=el('tbody');
+    rows.forEach(a=>{const di=dueInfo(a);
+      const st=d.canEdit?el('select',{class:'inp asg-status','aria-label':'Status for '+a.title,onclick:e=>e.stopPropagation()}):el('span',{class:'pill '+(ASG_PILL[a.status]||''),text:a.status});
+      if(d.canEdit){d.statuses.forEach(x=>st.add(new Option(x,x,false,x===a.status)));st.onchange=async()=>{try{await api('asg.save',{wsId,...asgFields(a),status:st.value});toast('Status updated.');reloadView()}catch(e){oops(e);st.value=a.status}}}
+      const doc=a.docId?el('a',{text:a.docName,onclick:e=>{e.stopPropagation();openNode(a.docId,'file')}}):el('span',{class:'muted',text:'—'});
+      const more=el('button',{type:'button',class:'icon-btn','aria-label':'More actions for '+a.title,text:'⋯',onclick:e=>{e.stopPropagation();showMenu(e.currentTarget,[
+        {icon:d.canEdit?'✏️':'👁',label:d.canEdit?'Edit':'View details',act:()=>editAssignment(d,a)},
+        d.canEdit&&asgOpen(a)?{icon:'📤',label:'Mark submitted',act:async()=>{try{await api('asg.save',{wsId,...asgFields(a),status:'Submitted'});toast('Marked submitted.');reloadView()}catch(err){oops(err)}}}:null,
+        d.canEdit&&a.status!=='Graded'?{icon:'🅰️',label:'Enter grade…',act:()=>editAssignment(d,{...a,status:'Graded'})}:null,
+        a.docId?{icon:'📄',label:'Open document',act:()=>openNode(a.docId,'file')}:null,
+        d.canEdit?'-':null,d.canEdit?{icon:'🗑️',label:'Delete',danger:true,act:async()=>{if(!await confirmDanger('Delete assignment',`Delete “${a.title}”? This cannot be undone. Linked documents are not affected.`))return;try{await api('asg.delete',{wsId,id:a.id});toast('Assignment deleted.');reloadView()}catch(err){oops(err)}}}:null])}});
+      tb.append(el('tr',{class:a.overdue||di.cls==='bad'?'late':'',onclick:()=>editAssignment(d,a)},
+        el('td',{style:'white-space:nowrap'},el('div',{text:di.text}),di.rel?el('div',{class:'due-rel '+di.cls,text:di.rel}):null),
+        el('td',{class:'nm'},(a.priority==='High'?'❗ ':'')+a.title,a.course&&a.course!==w.reference?el('div',{class:'tiny muted',style:'font-weight:400',text:a.course}):null),
+        el('td',{class:'hide-sm small',text:a.kind}),el('td',{},st),
+        el('td',{class:'num',text:a.points!=null?`${+a.points} / ${+a.maxPoints} (${a.pct}%)`:a.maxPoints!=null?`— / ${+a.maxPoints}`:'—'}),
+        el('td',{class:'num hide-sm',text:a.weight!=null?a.weight+'%':'—'}),el('td',{class:'hide-sm small'},doc),el('td',{class:'ic'},more)))});
+    t.append(tb);host.append(el('div',{class:'table-wrap'},t))}
+  sel.onchange=()=>{asgFilter=sel.value;draw()};kind.onchange=draw;q.oninput=draw;draw()}
+async function editAssignment(d,a){const ro=!d.canEdit,wsId=d.workspace.id;
+  const r=await openDialog({title:ro?'Assignment — '+a.title:a&&a.id?'Edit assignment':'New assignment',wide:true,submit:ro?'':(a&&a.id?'Save':'Add assignment'),cancel:ro?'Close':'Cancel',
+    fields:[{name:'title',label:'Title',required:true,full:1,max:200,value:a?.title||'',placeholder:'e.g., Chapter 4 problem set'},
+      {name:'kind',label:'Type',type:'select',options:d.kinds.map(k=>[k,k]),value:a?.kind||'Homework'},{name:'course',label:'Course / class',max:120,value:a?a.course:d.workspace.reference||''},
+      {name:'dueDate',label:'Due date',type:'date',value:a?.dueDate||''},{name:'dueTime',label:'Due time',type:'time',value:a?.dueTime||''},
+      {name:'status',label:'Status',type:'select',options:d.statuses.map(k=>[k,k]),value:a?.status||'Not started'},{name:'priority',label:'Priority',type:'select',options:d.priorities.map(k=>[k,k]),value:a?.priority||'Normal'},
+      {name:'points',label:'Points earned',type:'number',min:0,step:'any',value:a?.points??'',hint:'Leave blank until graded.'},{name:'maxPoints',label:'Points possible',type:'number',min:0,step:'any',value:a?.maxPoints??''},
+      {name:'weight',label:'Weight (% of course grade)',type:'number',min:0,maxv:100,step:'any',value:a?.weight??'',hint:'Optional. When set, the course grade is a weighted average.'},
+      {name:'docId',label:'Linked document',type:'select',options:[['','— None —'],...d.docs.map(x=>[x.id,x.name])],value:a?.docId||''},
+      {name:'notes',label:'Notes / instructions',type:'textarea',full:1,max:4000,value:a?.notes||''}],
+    onSubmit:ro?null:async v=>{await api('asg.save',{wsId,id:a?.id||'',...v});toast(a&&a.id?'Assignment saved.':'Assignment added.');reloadView()}});
+  return r}
+function asgCsv(d){const esc=x=>{x=x==null?'':String(x);if(/^[=+\-@\t\r]/.test(x))x="'"+x;return /[",\n]/.test(x)?'"'+x.replace(/"/g,'""')+'"':x};
+  const head=['Title','Type','Course','Due date','Due time','Status','Priority','Points earned','Points possible','Percent','Weight %','Linked document','Notes'];
+  const rows=d.items.map(a=>[a.title,a.kind,a.course,a.dueDate,a.dueTime,a.status,a.priority,a.points,a.maxPoints,a.pct,a.weight,a.docName,a.notes]);
+  const blob=new Blob(['\ufeff'+[head,...rows].map(r=>r.map(esc).join(',')).join('\r\n')],{type:'text/csv;charset=utf-8'});
+  const u=URL.createObjectURL(blob);const l=el('a',{href:u,download:d.workspace.name.replace(/[^\w .-]+/g,'_')+' - assignments.csv'});document.body.append(l);l.click();l.remove();setTimeout(()=>URL.revokeObjectURL(u),2000)}
 
 /* ── Tasks & workflows ── */
 async function viewTasks(v){const d=await api('tasks.list');const tab=route.arg||'mine';
@@ -3679,14 +3919,14 @@ function showUserMenu(e){showMenu(e.currentTarget,[{icon:'👤',label:'My accoun
 function showHelp(){const ul=(...li)=>el('ul',{style:'padding-left:18px;font-size:13.5px;line-height:1.6'},...li.map(x=>el('li',{text:x})));
   openDialog({title:'How to use FileShareNow',wide:true,submit:'',cancel:'Close',body:el('div',{},
     el('h4',{text:'Content'}),ul('My Files is your personal space. Upload with the Upload button or by dragging files onto the page; every file is encrypted at rest and fingerprinted (SHA-256).','Click a file to open its Details: preview, properties, sharing, versions, comments, workflow, assistant, and activity.','Uploading a file with the same name, or using “New version”, keeps the earlier versions; restore any of them from Versions.','Create .md, .txt, or .csv documents and edit them in the browser with “New document”.','Deleted items go to the Recycle bin and can be restored until the retention period ends.'),
-    el('h4',{text:'Business workspaces'}),ul('A workspace groups content, people, and tasks for a project, contract, opportunity, case, employee file, or proposal. Pick a business scenario and the folder structure is created for you.','Workspace members are managed from the workspace banner (👥 Members).'),
+    el('h4',{text:'Business workspaces'}),ul('A workspace groups content, people, and tasks for a project, contract, opportunity, case, employee file, proposal, or course. Pick a business scenario and the folder structure is created for you.','A Course / School Assignments workspace adds an assignment tracker (📚 Assignments on the workspace banner): due dates, status, points, weights, a running grade, overdue alerts, and CSV export. Upcoming and overdue work also appears on the Dashboard.','Workspace members are managed from the workspace banner (👥 Members). Managers can delete a workspace from its banner or the ⋯ menu on the Workspaces page; it goes to the recycle bin, and restoring it brings the workspace back with its members and assignments.'),
     el('h4',{text:'Sharing'}),ul('Share with people as Viewer, Commenter, Editor, or Manager. Folder sharing applies to everything inside.','“Get link” creates a public link for people outside the system, with optional password, expiration date, view-only mode, and download limit. Every view and download is logged.','Confidential items need a password on public links. Restricted items cannot have public links.'),
     el('h4',{text:'Workflows and signatures'}),ul('Start an approval, review, or digital-signature workflow on any document. People act in order from Tasks & Workflows.','Signing requires typing your full name and re-entering your password; the signature is bound to the document fingerprint and recorded in the audit log.'),
     el('h4',{text:'E-mail and notifications'}),ul('✉ Email sends links to selected items (never attachments) to people, notification groups, or any address; recipients sign in to open them. “Email this link” sends a public link.','On a folder or workspace, 🔔 Notifications chooses which notification groups and addresses get a summary e-mail, and for which activity (uploads, edits, deletions, comments, sharing, public-link downloads, workflows, governance changes). Activity is grouped into one e-mail.','Personal notices — items shared with you, tasks waiting for you, @mentions — are also e-mailed to the address on your profile.','Administrators set up the mail server and notification groups in Administration → Email & notifications.'),
     el('h4',{text:'Demo mode'}),ul('In demo mode, people sign in by picking their name — no password, MFA, or lockout. Administrators can add users without a password, or add one sample user per role. Use sample data only, and set real passwords before turning demo mode off.'),
     el('h4',{text:'Governance'}),ul('Classify items Public, Internal, Confidential, or Restricted. Documents containing SSNs or payment card numbers are classified Restricted automatically.','Retention dates prevent deletion before a date. Administrators and Content Managers can place legal holds that block changes and deletion.'),
     el('h4',{text:'Security'}),ul('Strong passwords plus an authenticator-app code, lockout after repeated failures, a '+settings.timeoutMin+'-minute inactivity lock, and session termination.','Role-based access enforced on the server, CSRF protection, strict Content-Security-Policy, and a tamper-evident (hash-chained) audit log.'),
-    el('p',{class:'tiny muted',style:'margin-top:10px',text:'FileShareNow v1.1 • Designed and developed by John H. Hinson III, PhD • Feature model inspired by OpenText Core Content Management; not affiliated with OpenText.'}))})}
+    el('p',{class:'tiny muted',style:'margin-top:10px',text:'FileShareNow v1.2 • Designed and developed by John H. Hinson III, PhD • Feature model inspired by OpenText Core Content Management; not affiliated with OpenText.'}))})}
 
 /* ════════════ START ════════════ */
 function applyChrome(){$('#chipAvatar').textContent=initials(ACTIVE.name);$('#chipName').textContent=ACTIVE.name;$('#chipRole').textContent=ROLES[ACTIVE.role]||ACTIVE.role;$('#navAdmin').hidden=!(can('viewAudit')||can('manageUsers'))}

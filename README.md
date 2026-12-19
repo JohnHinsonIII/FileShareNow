@@ -1,4 +1,4 @@
-# FileShareNow v1.1 — Prod build
+# FileShareNow v1.2 — Prod build
 
 Secure file sharing, collaboration, and content management in **one PHP file**.
 Feature model: OpenText Core Content Management / Core Share. Security core, demo mode, and e-mail & notifications: ProposalGatewayHub-FED v2.0.
@@ -16,7 +16,7 @@ After the first deploy:
 2. New installations start in **demo mode**: the password is optional and everyone signs in by picking their name. For real use, set your password (Administration → My account), then turn demo mode off in Administration → Settings; MFA enrollment then applies at next sign-in.
 3. To turn on e-mail: Administration → Email & notifications → enter the From address (and SMTP server, or leave blank for the host's mail), send a test, and add the cron job shown there (hPanel → Advanced → Cron Jobs).
 
-**Upgrading from v1.0:** replace index.php only. The database upgrades itself on first visit; existing data is kept. Existing installations keep their current demo-mode setting. Do not upload the `archive/` folder — it holds the previous build for rollback only.
+**Upgrading from v1.0 or v1.1:** replace index.php only (pushing to `main` does this automatically). The database upgrades itself on first visit; existing data is kept. Existing installations keep their current demo-mode setting. Do not upload the `archive/` folder — it holds the previous build for rollback only.
 
 On first visit the app creates **one data folder** (locked with a deny-all `.htaccess`):
 
@@ -33,13 +33,26 @@ On first visit the app creates **one data folder** (locked with a deny-all `.hta
 ## Features (OpenText Core–style)
 
 - **Document management** — My Files, folders, grid/list views, drag-and-drop chunked uploads (no host upload-size limit), version history with restore, ZIP download, in-browser preview (PDF, images, text) and editing (.md/.txt/.csv).
-- **Business workspaces from business scenarios** — Project, Sales Opportunity, Contract, Employee File (HR), Customer Service Case, Proposal, General; each seeds a folder structure, reference field, status, and members.
+- **Business workspaces from business scenarios** — Project, Sales Opportunity, Contract, Employee File (HR), Customer Service Case, Proposal, **Course / School Assignments**, General; each seeds a folder structure, reference field, status, and members.
 - **Secure sharing** — share with people as Viewer / Commenter / Editor / Manager (inherited down folders, capped by account role); **public links** with password, expiration, view-only, and download limits; every view/download logged; admin view of all links.
 - **Workflows** — sequential Approval, Review, and **Digital signature** (typed name + password re-authentication, bound to the document's SHA-256 and version). Tasks inbox, notifications.
 - **Information governance** — classification (Public / Internal / Confidential / Restricted), **automatic PII classification** (SSN, Luhn-checked card numbers → Restricted), retention dates, legal holds, recycle bin with retention purge.
 - **Content assistant** — summarize, key terms, dates/amounts/e-mails, ask questions across documents, compare two documents. Runs on the server; no content is sent to any outside service. Reads Word, Excel, PowerPoint, text-based PDF, and text.
 - **Search** — names, tags, descriptions, and text inside documents; filters by type and classification.
 - Comments with @mentions, favorites, recent, dashboard with activity feed, in-app notifications, per-user storage quotas.
+
+## New in v1.2
+
+- **Course / School Assignments workspace** (🎓) for tracking school or college coursework. It seeds Syllabus & Schedule, Assignments (Instructions & Rubrics, Drafts), Submitted Work, Graded & Feedback, Class Notes, Readings & Resources, and Exams & Quizzes (Study Guides) folders.
+- **Assignment tracker** — open it from **📚 Assignments** on the workspace banner:
+  - Each assignment has a title, type (homework, reading, essay, project, lab, discussion, presentation, quiz, exam), course, due date and time, status (Not started → In progress → Submitted → Graded, or Excused), priority, points earned / possible, weight, a linked document from the workspace, and notes.
+  - Summary cards for open, due in 7 days, overdue, submitted, and graded work, plus a **running course grade** with letter grade — weighted when weights are set, otherwise total points.
+  - Overdue rows are highlighted; change status inline; filter by status, type, or text; **Export CSV**.
+  - The **Dashboard** lists upcoming (next 14 days) and overdue assignments across every course workspace you can see; workspace cards show open / overdue counts and the current grade.
+  - Editors and Managers can add and change assignments; Viewers see the tracker read-only. Every change is recorded in the audit log.
+- **Delete a workspace** — Managers (and Administrators) can delete a workspace from **🗑 Delete** on its banner or the **⋯** menu on the Workspaces page, after typing its name to confirm. Everything moves to the recycle bin, members are notified, and the action is audited. Items under legal hold or retention block deletion.
+  - **Restore** it from the Recycle bin to bring the workspace back with its members and assignments (renamed “(restored)” if the name has been reused). **Delete permanently** — or the automatic recycle-bin purge — removes the workspace, its files, and its assignments.
+- Upgrading: replace index.php. The `assignments` table is created automatically on first visit; existing data is untouched.
 
 ## New in v1.1
 
