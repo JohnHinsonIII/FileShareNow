@@ -39,6 +39,12 @@ jobs:
           LFTP_PASSWORD: ${{ secrets.FTP_PASSWORD }}
           TARGET_DIR: ${{ vars.FTP_SERVER_DIR || './' }}
         run: |
+          # Strip stray spaces/line breaks pasted into the secrets
+          trim() { printf '%s' "$1" | tr -d '\r\n' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//'; }
+          export FTP_USERNAME="$(trim "$FTP_USERNAME")"
+          export FTP_SERVER="$(trim "$FTP_SERVER")"
+          export LFTP_PASSWORD="$(trim "$LFTP_PASSWORD")"
+          export TARGET_DIR="$(trim "$TARGET_DIR")"
           cat > /tmp/deploy.lftp.in <<'LFTP'
           set ftp:ssl-allow no
           set ftp:passive-mode on
