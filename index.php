@@ -1,7 +1,7 @@
 <?php
 /**
  * ═══════════════════════════════════════════════════════════════════
- *  FileShareNow — v1.3 (Prod build)
+ *  FileShareNow — v1.4 (Prod build)
  *  Secure file sharing, collaboration, and content management
  *  (feature model: OpenText Core Content Management / Core Share)
  *  SINGLE-FILE PHP 8.1+ / SQLite multi-user application
@@ -48,7 +48,7 @@ define('FSN_KEY_FILE', '');              // optional key file outside the web ro
 define('FSN_FORCE_HTTPS', true);         // SC-8 (localhost exempt for testing)
 define('FSN_TRUST_PROXY', false);        // true only behind Cloudflare / a proxy
 define('FSN_APP_NAME', 'FileShareNow');
-define('FSN_APP_VERSION', 'v1.3');
+define('FSN_APP_VERSION', 'v1.4');
 define('FSN_ISSUER', 'FileShareNow');    // label in authenticator apps
 /* ── DEMO MODE ─────────────────────────────────────────────────────
  * Initial value for NEW installations (as in ProposalGatewayHub-FED).
@@ -1394,6 +1394,23 @@ function handleContent(string $action, array $body, array $U, array $S): never {
         $id = createFolder($pid, $name, $pid === '' ? $owner : $U['id'], $ws);
         audit('FOLDER_CREATED', $name, 'success', null, $id);
         ok(['id' => $id]);
+    }
+    case 'nodes.ensurePath': {   // folder upload: create a nested folder path under parentId, reusing folders that already exist
+        $pid = cleanStr($body['parentId'] ?? '', 40);
+        $parts = array_values(array_filter((array)($body['path'] ?? []), fn($x) => is_string($x) && trim($x) !== ''));
+        if (!$parts) fail('Folder path is empty.'); if (count($parts) > 32) fail('Folders can be nested at most 32 levels deep.');
+        if ($pid === '') { requireCap('upload'); $owner = $U['id']; $ws = ''; }
+        else { $p = loadNode($pid, 3, 'Folder'); if ($p['type'] !== 'folder') fail('Not a folder.'); $owner = $p['owner_id']; $ws = $p['workspace_id']; }
+        $created = 0;
+        foreach ($parts as $seg) {
+            $name = cleanName($seg);
+            [$w, $a] = siblingSql($pid, $U['id']);
+            $q = db()->prepare("SELECT * FROM nodes WHERE $w AND type='folder' AND name=? COLLATE NOCASE AND deleted_at=0 LIMIT 1"); $q->execute(array_merge($a, [$name]));
+            if ($ex = $q->fetch()) { loadNode($ex['id'], 3, 'Folder'); $pid = $ex['id']; continue; }
+            $pid = createFolder($pid, $name, $pid === '' ? $owner : $U['id'], $ws); $created++;
+            audit('FOLDER_CREATED', $name . ' (folder upload)', 'success', null, $pid);
+        }
+        ok(['id' => $pid, 'created' => $created]);
     }
     case 'nodes.rename': {
         $n = loadNode($body['id'] ?? '', 3); $name = cleanName($body['name'] ?? '');
@@ -3245,7 +3262,7 @@ footer.app{text-align:center;color:var(--muted);font-size:11.5px;padding:16px}
       </aside>
       <main class="main-content" id="view" tabindex="-1" aria-live="polite"></main>
     </div>
-    <footer class="app">FileShareNow v1.3 • Secure multi-user content workspace (PHP / SQLite, AES-256-GCM encrypted at rest) • Developed by John H. Hinson III, PhD</footer>
+    <footer class="app">FileShareNow v1.4 • Secure multi-user content workspace (PHP / SQLite, AES-256-GCM encrypted at rest) • Developed by John H. Hinson III, PhD</footer>
   </div>
 </div>
 
@@ -3259,7 +3276,7 @@ footer.app{text-align:center;color:var(--muted);font-size:11.5px;padding:16px}
 <div class="modal" id="dlg"><div class="modal-content" id="dlgCard" role="dialog" aria-modal="true"></div></div>
 <div class="notification" id="notification" role="status"><span id="notificationText"></span></div>
 <div class="timeout-warn" id="timeoutWarn" hidden role="alert"><span id="timeoutText">Your session will lock soon.</span><button type="button" class="btn btn-sm" id="stayBtn">Stay signed in</button></div>
-<input type="file" id="fileInput" multiple hidden>
+<input type="file" id="fileInput" multiple hidden><input type="file" id="folderInput" webkitdirectory directory multiple hidden>
 <input type="file" id="versionInput" hidden>
 
 --FSN-ASSET:qrcode.js--
@@ -3268,7 +3285,7 @@ var qrcode=function(){var t=function(t,r){var e=t,n=g[r],o=null,i=0,a=null,u=[],
 
 --FSN-ASSET:app.js--
 /* ═══════════════════════════════════════════════════
-   FileShareNow v1.3 — client
+   FileShareNow v1.4 — client
    Security layer carried over from ProposalGatewayHub-FED.
    All rendering uses DOM APIs (textContent), never HTML strings from data.
    ═══════════════════════════════════════════════════ */
@@ -3501,12 +3518,13 @@ async function viewFiles(v){
   const canAdd=d.perm>=3&&can('upload');
   const tb=el('div',{class:'toolbar'});
   if(canAdd){tb.append(el('button',{class:'btn btn-primary',onclick:()=>$('#fileInput').click()},svgIcon(['M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4','M17 8l-5-5-5 5','M12 3v12']),'Upload'),
+    el('button',{class:'btn',onclick:()=>$('#folderInput').click(),title:'Upload a whole folder, including its subfolders'},svgIcon(['M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z','M12 17v-6','M9 14l3-3 3 3']),'Upload folder'),
     el('button',{class:'btn',onclick:newFolder},svgIcon(['M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z']),'New folder'),
     el('button',{class:'btn',onclick:newTextDoc},'📝 New document'))}
   tb.append(...selectionButtons().filter(Boolean));
   tb.append(el('span',{class:'grow'}),filterBox(),viewToggle());
   v.append(tb);
-  if(canAdd){const ua=el('div',{class:'upload-area',id:'uploadArea',tabindex:'0',role:'button','aria-label':'Upload files'},el('strong',{text:'Click to upload'}),' or drag and drop files here',el('div',{class:'tiny',text:`Any document type except blocked executables • up to ${settings.maxUploadMB} MB each • encrypted at rest`}));
+  if(canAdd){const ua=el('div',{class:'upload-area',id:'uploadArea',tabindex:'0',role:'button','aria-label':'Upload files'},el('strong',{text:'Click to upload'}),' or drag and drop files or entire folders here',el('div',{class:'tiny',text:`Any document type except blocked executables • up to ${settings.maxUploadMB} MB each • encrypted at rest`}));
     ua.onclick=()=>$('#fileInput').click();ua.onkeydown=e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();$('#fileInput').click()}};wireDrop(ua);v.append(ua)}
   v.append(el('div',{class:'sel-info',id:'selInfo'}));
   const host=el('div',{id:'itemsHost'});v.append(host);renderItems();
@@ -3610,15 +3628,15 @@ async function sendChunk(uid,i,blob){let r;try{r=await fetch(API+'&chunk='+encod
   const d=await r.json().catch(()=>({ok:false,error:'Server error ('+r.status+')'}));if(d.csrf)CSRF=d.csrf;if(!d.ok){if(r.status===401)signedOut();else if(r.status===423)showUnlock();throw new Error(d.error||'Upload failed')}return d}
 function uploadFiles(files,opt={}){
   if(!can('upload'))return toast('Your role cannot upload files.','error');
-  const parentId=opt.parentId!=null?opt.parentId:(curFolder?curFolder.id:'');let applyAll=null;
-  [...files].forEach(file=>{upQueue=upQueue.then(async()=>{const t=trayRow(file.name);
+  const defParent=opt.parentId!=null?opt.parentId:(curFolder?curFolder.id:'');let applyAll=null;
+  [...files].forEach(file=>{upQueue=upQueue.then(async()=>{const t=trayRow(file._fsnLabel||file.name);const parentId=file._fsnParent!=null?file._fsnParent:defParent;if(file._fsnSkip){t.err('skipped — '+file._fsnSkip);return}
     try{if(file.size>(settings.maxUploadMB||250)*1048576)throw new Error(`larger than the ${settings.maxUploadMB} MB limit`);
       let init=await api('files.uploadInit',{parentId,name:file.name,size:file.size,replaceId:opt.replaceId||''});
       if(init.conflict){let mode=applyAll;if(!mode){mode=await choose('A file with this name already exists',`“${init.name}” already exists here. Upload it as a new version, or keep both?`,[{label:'Skip',value:'skip'},{label:'Keep both',value:'keep'},{label:'New version',value:'replace',cls:'btn-primary'}]);if(files.length>1&&mode!=='skip')applyAll=mode}
         if(mode==='skip'){t.err('skipped');return}init=await api('files.uploadInit',{parentId,name:file.name,size:file.size,mode})}
       const cs=init.chunkSize,n=Math.max(1,Math.ceil(file.size/cs));
       if(file.size>0)for(let i=0;i<n;i++){await sendChunk(init.uploadId,i,file.slice(i*cs,Math.min(file.size,(i+1)*cs)));t.set((i+1)/n*.95)}
-      const fin=await api('files.uploadFinish',{uploadId:init.uploadId});t.ok(fin.item.name+' ✓'+(fin.pii?' — personal data detected, classified Restricted':''));
+      const fin=await api('files.uploadFinish',{uploadId:init.uploadId});t.ok((file._fsnLabel?file._fsnLabel.replace(/[^/]*$/,''):'')+fin.item.name+' ✓'+(fin.pii?' — personal data detected, classified Restricted':''));
       if(fin.pii)toast(`“${fin.item.name}” contains personal data (SSN or card number) and was classified Restricted.`,'warning');
     }catch(e){t.err(e.message)}})});
   upQueue=upQueue.then(()=>{if(['files','folder'].includes(route.view))reloadView();if(opt.replaceId&&drawerId===opt.replaceId)openDetails(opt.replaceId,'versions');ping();
@@ -3628,7 +3646,42 @@ function uploadVersion(it){const i=$('#versionInput');i.value='';i.onchange=()=>
 function wireDrop(zone){let n=0;zone.addEventListener('dragenter',e=>{if(![...(e.dataTransfer.types||[])].includes('Files'))return;e.preventDefault();n++;zone.classList.add('drag-over')});
   zone.addEventListener('dragover',e=>{if([...(e.dataTransfer.types||[])].includes('Files'))e.preventDefault()});
   zone.addEventListener('dragleave',()=>{if(--n<=0){n=0;zone.classList.remove('drag-over')}});
-  zone.addEventListener('drop',e=>{e.preventDefault();e.stopPropagation();n=0;zone.classList.remove('drag-over');if(e.dataTransfer.files.length)uploadFiles(e.dataTransfer.files)})}
+  zone.addEventListener('drop',e=>{e.preventDefault();e.stopPropagation();n=0;zone.classList.remove('drag-over');
+    const entries=[...(e.dataTransfer.items||[])].filter(i=>i.kind==='file').map(i=>i.webkitGetAsEntry?i.webkitGetAsEntry():null);
+    if(entries.length&&entries.every(Boolean)&&entries.some(x=>x.isDirectory))dropTree(entries);
+    else if(e.dataTransfer.files.length)uploadFiles(e.dataTransfer.files)})}
+
+/* ── Folder uploads (drag-and-drop folders or "Upload folder") ── */
+const JUNK_FILES=/^(\.ds_store|thumbs\.db|desktop\.ini|\._.*|~\$.*)$/i;
+const readDir=dir=>new Promise((res,rej)=>{const r=dir.createReader(),out=[];const next=()=>r.readEntries(b=>{if(!b.length)return res(out);out.push(...b);next()},rej);next()});
+const entryFile=en=>new Promise((res,rej)=>en.file(res,rej));
+async function dropTree(entries){const items=[],dirs=[];let n=0;
+  try{const walk=async(en,path)=>{if(++n>20000)throw new Error('Too many items — drop fewer than 20,000 files at a time.');
+      if(en.isDirectory){const p=path?path+'/'+en.name:en.name;dirs.push(p);for(const c of await readDir(en))await walk(c,p)}
+      else if(en.isFile){const f=await entryFile(en);items.push({file:f,dir:path})}};
+    for(const en of entries)await walk(en,'')}catch(err){return toast(err.message||'Could not read the dropped folder.','error')}
+  uploadTree(items,dirs)}
+async function uploadTree(items,dirs){
+  if(!can('upload'))return toast('Your role cannot upload files.','error');
+  const skipped=items.filter(i=>JUNK_FILES.test(i.file.name)||i.dir.split('/').some(p=>p.startsWith('.')));items=items.filter(i=>!skipped.includes(i));
+  const tooBig=items.filter(i=>i.file.size>(settings.maxUploadMB||250)*1048576);
+  const allDirs=[...new Set([...dirs.filter(d=>!d.split('/').some(p=>p.startsWith('.'))),...items.map(i=>i.dir).filter(Boolean)])].sort((a,b)=>a.split('/').length-b.split('/').length||a.localeCompare(b));
+  if(!items.length&&!allDirs.length)return toast('Nothing to upload in that folder.','warning');
+  const bytes=items.reduce((a,i)=>a+i.file.size,0),top=[...new Set(allDirs.map(d=>d.split('/')[0]))];
+  const where=curFolder&&curFolder.folder?'“'+curFolder.folder.name+'”':'My Files';
+  const msg=`Upload ${top.length===1?'the folder “'+top[0]+'”':top.length+' folders'} to ${where}?\n\n`+
+    `${items.length} file${items.length===1?'':'s'} (${fmtSize(bytes)}) in ${allDirs.length} folder${allDirs.length===1?'':'s'}. The folder structure is kept; folders that already exist here are merged.`+
+    (tooBig.length?`\n\n${tooBig.length} file${tooBig.length===1?' is':'s are'} over the ${settings.maxUploadMB} MB limit and will be skipped.`:'')+
+    (skipped.length?`\n${skipped.length} system/hidden file${skipped.length===1?'':'s'} (e.g., .DS_Store) will be skipped.`:'');
+  if(!await choose('Upload folder',msg,[{label:'Cancel',value:false},{label:'Upload',value:true,cls:'btn-primary'}]))return;
+  const base=curFolder?curFolder.id:'',ids={'':base};
+  upQueue=upQueue.then(async()=>{const t=trayRow('Creating '+allDirs.length+' folder'+(allDirs.length===1?'':'s')+'…');let made=0;
+    try{for(const d of allDirs){if(ids[d]!=null)continue;const parts=d.split('/'),parent=parts.slice(0,-1).join('/');
+        const r=await api('nodes.ensurePath',{parentId:ids[parent]!=null?ids[parent]:base,path:ids[parent]!=null?[parts[parts.length-1]]:parts});ids[d]=r.id;made+=r.created;t.set(Object.keys(ids).length/(allDirs.length+1))}
+      t.ok(`Folders ready (${made} new${allDirs.length-made?`, ${allDirs.length-made} existing`:''}) ✓`)}
+    catch(err){t.err(err.message);items.forEach(i=>i.file._fsnSkip='folder could not be created');return}
+    items.forEach(i=>{i.file._fsnParent=ids[i.dir]!=null?ids[i.dir]:base;i.file._fsnLabel=i.dir?i.dir+'/'+i.file.name:i.file.name})});
+  uploadFiles(items.map(i=>i.file),{parentId:base})}
 
 /* ── Text documents created and edited in the browser ── */
 async function newTextDoc(){await openDialog({title:'New document',submit:'Create and edit',fields:[{name:'name',label:'File name',required:true,full:1,value:'Notes.md',max:170,hint:'Use .md (Markdown), .txt, or .csv.'}],
@@ -4243,7 +4296,7 @@ function showAssistant(){const q=el('input',{class:'inp',placeholder:'e.g., What
 function showUserMenu(e){showMenu(e.currentTarget,[{icon:'👤',label:'My account',act:()=>go('admin/account')},can('viewAudit')||can('manageUsers')?{icon:'🛡️',label:'Administration',act:()=>go('admin/overview')}:null,'-',{icon:'🔒',label:'Lock now',act:()=>lockNow('manual')},{icon:'↪',label:'Sign out',act:signOut}])}
 function showHelp(){const ul=(...li)=>el('ul',{style:'padding-left:18px;font-size:13.5px;line-height:1.6'},...li.map(x=>el('li',{text:x})));
   openDialog({title:'How to use FileShareNow',wide:true,submit:'',cancel:'Close',body:el('div',{},
-    el('h4',{text:'Content'}),ul('My Files is your personal space. Upload with the Upload button or by dragging files onto the page; every file is encrypted at rest and fingerprinted (SHA-256).','Click a file to open its Details: preview, properties, sharing, versions, comments, workflow, assistant, and activity.','Uploading a file with the same name, or using “New version”, keeps the earlier versions; restore any of them from Versions.','Create .md, .txt, or .csv documents and edit them in the browser with “New document”.','Deleted items go to the Recycle bin and can be restored until the retention period ends.'),
+    el('h4',{text:'Content'}),ul('My Files is your personal space. Upload with the Upload button or by dragging files onto the page — drag a whole folder (or use Upload folder) to upload it with all its subfolders; every file is encrypted at rest and fingerprinted (SHA-256).','Click a file to open its Details: preview, properties, sharing, versions, comments, workflow, assistant, and activity.','Uploading a file with the same name, or using “New version”, keeps the earlier versions; restore any of them from Versions.','Create .md, .txt, or .csv documents and edit them in the browser with “New document”.','Deleted items go to the Recycle bin and can be restored until the retention period ends.'),
     el('h4',{text:'Business workspaces'}),ul('A workspace groups content, people, and tasks for a project, contract, opportunity, case, employee file, proposal, or course. Pick a business scenario and the folder structure is created for you.','A Course / School Assignments workspace adds an assignment tracker (📚 Assignments on the workspace banner): due dates, status, points, weights, a running grade, overdue alerts, and CSV export. Upcoming and overdue work also appears on the Dashboard.','An Ebook / Paper Book Project workspace adds a book plan (📖 Book plan on the banner): chapters with status and word counts (counted from the linked manuscript file), progress toward the word target and estimated page count, and a production checklist for ebook and print — editing, cover, formatting, ISBN, upload, and launch.','Workspace members are managed from the workspace banner (👥 Members). Managers can delete a workspace from its banner or the ⋯ menu on the Workspaces page; it goes to the recycle bin, and restoring it brings the workspace back with its members and assignments.'),
     el('h4',{text:'Sharing'}),ul('Share with people as Viewer, Commenter, Editor, or Manager. Folder sharing applies to everything inside.','“Get link” creates a public link for people outside the system, with optional password, expiration date, view-only mode, and download limit. Every view and download is logged.','Confidential items need a password on public links. Restricted items cannot have public links.'),
     el('h4',{text:'Workflows and signatures'}),ul('Start an approval, review, or digital-signature workflow on any document. People act in order from Tasks & Workflows.','Signing requires typing your full name and re-entering your password; the signature is bound to the document fingerprint and recorded in the audit log.'),
@@ -4251,7 +4304,7 @@ function showHelp(){const ul=(...li)=>el('ul',{style:'padding-left:18px;font-siz
     el('h4',{text:'Demo mode'}),ul('In demo mode, people sign in by picking their name — no password, MFA, or lockout. Administrators can add users without a password, or add one sample user per role. Use sample data only, and set real passwords before turning demo mode off.'),
     el('h4',{text:'Governance'}),ul('Classify items Public, Internal, Confidential, or Restricted. Documents containing SSNs or payment card numbers are classified Restricted automatically.','Retention dates prevent deletion before a date. Administrators and Content Managers can place legal holds that block changes and deletion.'),
     el('h4',{text:'Security'}),ul('Strong passwords plus an authenticator-app code, lockout after repeated failures, a '+settings.timeoutMin+'-minute inactivity lock, and session termination.','Role-based access enforced on the server, CSRF protection, strict Content-Security-Policy, and a tamper-evident (hash-chained) audit log.'),
-    el('p',{class:'tiny muted',style:'margin-top:10px',text:'FileShareNow v1.3 • Designed and developed by John H. Hinson III, PhD • Feature model inspired by OpenText Core Content Management; not affiliated with OpenText.'}))})}
+    el('p',{class:'tiny muted',style:'margin-top:10px',text:'FileShareNow v1.4 • Designed and developed by John H. Hinson III, PhD • Feature model inspired by OpenText Core Content Management; not affiliated with OpenText.'}))})}
 
 /* ════════════ START ════════════ */
 function applyChrome(){$('#chipAvatar').textContent=initials(ACTIVE.name);$('#chipName').textContent=ACTIVE.name;$('#chipRole').textContent=ROLES[ACTIVE.role]||ACTIVE.role;$('#navAdmin').hidden=!(can('viewAudit')||can('manageUsers'))}
@@ -4264,6 +4317,8 @@ function init(){
   $('#notifBtn').onclick=showNotifications;$('#assistBtn').onclick=showAssistant;$('#userBtn').onclick=showUserMenu;$('#helpBtn').onclick=showHelp;
   $('#drawerClose').onclick=closeDrawer;$('#stayBtn').onclick=()=>{lastTouch=0;touch();ping()};
   $('#fileInput').onchange=e=>{if(e.target.files.length)uploadFiles(e.target.files);e.target.value=''};
+  $('#folderInput').onchange=e=>{const fs=[...e.target.files];e.target.value='';if(!fs.length)return;
+    uploadTree(fs.map(f=>({file:f,dir:(f.webkitRelativePath||f.name).split('/').slice(0,-1).join('/')})),[])};
   $('#dlg').addEventListener('mousedown',e=>{if(e.target.id==='dlg')closeDlg()});
   document.addEventListener('click',e=>{if(menuEl&&!menuEl.contains(e.target))closeMenu()});
   document.addEventListener('keydown',e=>{if(e.key==='Escape'){if(menuEl)closeMenu();else if($('#dlg').classList.contains('active'))closeDlg();else closeDrawer()}

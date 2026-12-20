@@ -1,4 +1,4 @@
-# FileShareNow v1.3 — Prod build
+# FileShareNow v1.4 — Prod build
 
 Secure file sharing, collaboration, and content management in **one PHP file**.
 Feature model: OpenText Core Content Management / Core Share. Security core, demo mode, and e-mail & notifications: ProposalGatewayHub-FED v2.0.
@@ -16,7 +16,7 @@ After the first deploy:
 2. New installations start in **demo mode**: the password is optional and everyone signs in by picking their name. For real use, set your password (Administration → My account), then turn demo mode off in Administration → Settings; MFA enrollment then applies at next sign-in.
 3. To turn on e-mail: Administration → Email & notifications → enter the From address (and SMTP server, or leave blank for the host's mail), send a test, and add the cron job shown there (hPanel → Advanced → Cron Jobs).
 
-**Upgrading from v1.0–v1.2:** replace index.php only (pushing to `main` does this automatically). The database upgrades itself on first visit; existing data is kept. Existing installations keep their current demo-mode setting. Do not upload the `archive/` folder — it holds the previous build for rollback only.
+**Upgrading from v1.0–v1.3:** replace index.php only (pushing to `main` does this automatically). The database upgrades itself on first visit; existing data is kept. Existing installations keep their current demo-mode setting. Do not upload the `archive/` folder — it holds the previous build for rollback only.
 
 On first visit the app creates **one data folder** (locked with a deny-all `.htaccess`):
 
@@ -32,7 +32,7 @@ On first visit the app creates **one data folder** (locked with a deny-all `.hta
 
 ## Features (OpenText Core–style)
 
-- **Document management** — My Files, folders, grid/list views, drag-and-drop chunked uploads (no host upload-size limit), version history with restore, ZIP download, in-browser preview (PDF, images, text) and editing (.md/.txt/.csv).
+- **Document management** — My Files, folders, grid/list views, drag-and-drop chunked uploads of files **or entire folders** (no host upload-size limit), version history with restore, ZIP download, in-browser preview (PDF, images, text) and editing (.md/.txt/.csv).
 - **Business workspaces from business scenarios** — Project, Sales Opportunity, Contract, Employee File (HR), Customer Service Case, Proposal, **Course / School Assignments**, **Ebook / Paper Book Project**, General; each seeds a folder structure, reference field, status, and members.
 - **Secure sharing** — share with people as Viewer / Commenter / Editor / Manager (inherited down folders, capped by account role); **public links** with password, expiration, view-only, and download limits; every view/download logged; admin view of all links.
 - **Workflows** — sequential Approval, Review, and **Digital signature** (typed name + password re-authentication, bound to the document's SHA-256 and version). Tasks inbox, notifications.
@@ -40,6 +40,13 @@ On first visit the app creates **one data folder** (locked with a deny-all `.hta
 - **Content assistant** — summarize, key terms, dates/amounts/e-mails, ask questions across documents, compare two documents. Runs on the server; no content is sent to any outside service. Reads Word, Excel, PowerPoint, text-based PDF, and text.
 - **Search** — names, tags, descriptions, and text inside documents; filters by type and classification.
 - Comments with @mentions, favorites, recent, dashboard with activity feed, in-app notifications, per-user storage quotas.
+
+## New in v1.4
+
+- **Folder uploads** — drag one or more folders from your computer onto any folder or workspace (or click **Upload folder** in the toolbar) to upload everything inside, keeping the full subfolder structure (up to 32 levels, 20,000 files per drop).
+  - A confirmation shows the number of files, total size, and folders first; folders that already exist with the same name are **merged** rather than duplicated, and the usual “Skip / Keep both / New version” choice applies once to all duplicate files.
+  - Empty folders are recreated (drag-and-drop); system files such as `.DS_Store`, `Thumbs.db`, and `desktop.ini` are skipped; files over the size limit are reported and skipped.
+  - Every file goes through the normal chunked, encrypted upload with the same policy checks (blocked types, PII classification, quotas), and each new folder is audited. Folders uploaded into a workspace inherit its members and permissions.
 
 ## New in v1.3
 
