@@ -1,4 +1,4 @@
-# FileShareNow v1.2 — Prod build
+# FileShareNow v1.3 — Prod build
 
 Secure file sharing, collaboration, and content management in **one PHP file**.
 Feature model: OpenText Core Content Management / Core Share. Security core, demo mode, and e-mail & notifications: ProposalGatewayHub-FED v2.0.
@@ -16,7 +16,7 @@ After the first deploy:
 2. New installations start in **demo mode**: the password is optional and everyone signs in by picking their name. For real use, set your password (Administration → My account), then turn demo mode off in Administration → Settings; MFA enrollment then applies at next sign-in.
 3. To turn on e-mail: Administration → Email & notifications → enter the From address (and SMTP server, or leave blank for the host's mail), send a test, and add the cron job shown there (hPanel → Advanced → Cron Jobs).
 
-**Upgrading from v1.0 or v1.1:** replace index.php only (pushing to `main` does this automatically). The database upgrades itself on first visit; existing data is kept. Existing installations keep their current demo-mode setting. Do not upload the `archive/` folder — it holds the previous build for rollback only.
+**Upgrading from v1.0–v1.2:** replace index.php only (pushing to `main` does this automatically). The database upgrades itself on first visit; existing data is kept. Existing installations keep their current demo-mode setting. Do not upload the `archive/` folder — it holds the previous build for rollback only.
 
 On first visit the app creates **one data folder** (locked with a deny-all `.htaccess`):
 
@@ -33,13 +33,24 @@ On first visit the app creates **one data folder** (locked with a deny-all `.hta
 ## Features (OpenText Core–style)
 
 - **Document management** — My Files, folders, grid/list views, drag-and-drop chunked uploads (no host upload-size limit), version history with restore, ZIP download, in-browser preview (PDF, images, text) and editing (.md/.txt/.csv).
-- **Business workspaces from business scenarios** — Project, Sales Opportunity, Contract, Employee File (HR), Customer Service Case, Proposal, **Course / School Assignments**, General; each seeds a folder structure, reference field, status, and members.
+- **Business workspaces from business scenarios** — Project, Sales Opportunity, Contract, Employee File (HR), Customer Service Case, Proposal, **Course / School Assignments**, **Ebook / Paper Book Project**, General; each seeds a folder structure, reference field, status, and members.
 - **Secure sharing** — share with people as Viewer / Commenter / Editor / Manager (inherited down folders, capped by account role); **public links** with password, expiration, view-only, and download limits; every view/download logged; admin view of all links.
 - **Workflows** — sequential Approval, Review, and **Digital signature** (typed name + password re-authentication, bound to the document's SHA-256 and version). Tasks inbox, notifications.
 - **Information governance** — classification (Public / Internal / Confidential / Restricted), **automatic PII classification** (SSN, Luhn-checked card numbers → Restricted), retention dates, legal holds, recycle bin with retention purge.
 - **Content assistant** — summarize, key terms, dates/amounts/e-mails, ask questions across documents, compare two documents. Runs on the server; no content is sent to any outside service. Reads Word, Excel, PowerPoint, text-based PDF, and text.
 - **Search** — names, tags, descriptions, and text inside documents; filters by type and classification.
 - Comments with @mentions, favorites, recent, dashboard with activity feed, in-app notifications, per-user storage quotas.
+
+## New in v1.3
+
+- **Ebook / Paper Book Project workspace** (📖) for writing and publishing a book. It seeds Planning & Outline, Manuscript (Drafts, Revisions, Final Manuscript), Editorial, Design (ebook cover, print wrap, interior layout, images), Front & Back Matter, Production Files (EPUB, print PDF), Publishing & Distribution (ISBN & copyright, metadata), Marketing & Launch, and Contracts & Permissions folders.
+- **Book plan** — open it from **📖 Book plan** on the workspace banner:
+  - **Book details**: author, genre, formats (ebook and print, ebook only, or print only), print trim size, whole-book word target, and target publish date with a countdown.
+  - **Manuscript**: chapters plus front and back matter, in order (move up / down), each with status (Outline → Drafting → Revising → Editing → Proofread → Final), words written and target, writer, due date, linked manuscript document, and notes. **Count words from document** reads the linked Word, text, or text-based PDF file. Export the outline as CSV.
+  - **Progress**: words toward the target, estimated print pages (≈275 words per page), chapters final, a status pipeline, checklist completion, and overdue items.
+  - **Production checklist**: 26 standard steps seeded for every new book across Planning, Writing, Editing, Design & Formatting, Publishing, and Marketing & Launch — e.g., developmental edit, ebook cover, EPUB formatting, print cover wrap, proof copy, ISBNs, copyright, retailer uploads, ARCs, launch. Ebook-only and print-only steps are tagged and hidden when the book is not being published in that format. Add, edit, check off, or delete steps; set owners and due dates.
+  - Overdue chapters and tasks are highlighted, and upcoming book deadlines appear with assignments in the Dashboard's **Upcoming deadlines** panel. Workspace cards show words, percent of target, and tasks done.
+  - Editors and Managers can change the plan; Viewers see it read-only. Every change is audited. Deleting the workspace permanently also removes its book plan.
 
 ## New in v1.2
 

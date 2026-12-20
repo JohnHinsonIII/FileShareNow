@@ -1,7 +1,7 @@
 <?php
 /**
  * ═══════════════════════════════════════════════════════════════════
- *  FileShareNow — v1.2 (Prod build)
+ *  FileShareNow — v1.3 (Prod build)
  *  Secure file sharing, collaboration, and content management
  *  (feature model: OpenText Core Content Management / Core Share)
  *  SINGLE-FILE PHP 8.1+ / SQLite multi-user application
@@ -48,7 +48,7 @@ define('FSN_KEY_FILE', '');              // optional key file outside the web ro
 define('FSN_FORCE_HTTPS', true);         // SC-8 (localhost exempt for testing)
 define('FSN_TRUST_PROXY', false);        // true only behind Cloudflare / a proxy
 define('FSN_APP_NAME', 'FileShareNow');
-define('FSN_APP_VERSION', 'v1.2');
+define('FSN_APP_VERSION', 'v1.3');
 define('FSN_ISSUER', 'FileShareNow');    // label in authenticator apps
 /* ── DEMO MODE ─────────────────────────────────────────────────────
  * Initial value for NEW installations (as in ProposalGatewayHub-FED).
@@ -379,6 +379,17 @@ function dbInit(PDO $pdo): void {
         priority TEXT NOT NULL DEFAULT 'Normal', points REAL, max_points REAL, weight REAL, node_id TEXT NOT NULL DEFAULT '', notes TEXT NOT NULL DEFAULT '',
         submitted_at INTEGER NOT NULL DEFAULT 0, created_by TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, updated_by TEXT NOT NULL DEFAULT '', updated_at INTEGER NOT NULL);
     CREATE INDEX IF NOT EXISTS ix_asg_ws ON assignments(workspace_id, due_date);
+    CREATE TABLE IF NOT EXISTS book_meta (workspace_id TEXT PRIMARY KEY, target_words INTEGER NOT NULL DEFAULT 0, publish_date TEXT NOT NULL DEFAULT '',
+        formats TEXT NOT NULL DEFAULT 'both', genre TEXT NOT NULL DEFAULT '', trim_size TEXT NOT NULL DEFAULT '', author TEXT NOT NULL DEFAULT '', updated_at INTEGER NOT NULL DEFAULT 0, updated_by TEXT NOT NULL DEFAULT '');
+    CREATE TABLE IF NOT EXISTS book_chapters (id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL, seq INTEGER NOT NULL DEFAULT 0, part TEXT NOT NULL DEFAULT 'Body',
+        title TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'Outline', words INTEGER NOT NULL DEFAULT 0, target_words INTEGER NOT NULL DEFAULT 0, writer TEXT NOT NULL DEFAULT '',
+        due_date TEXT NOT NULL DEFAULT '', node_id TEXT NOT NULL DEFAULT '', notes TEXT NOT NULL DEFAULT '', created_by TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL,
+        updated_by TEXT NOT NULL DEFAULT '', updated_at INTEGER NOT NULL);
+    CREATE INDEX IF NOT EXISTS ix_bch_ws ON book_chapters(workspace_id, seq);
+    CREATE TABLE IF NOT EXISTS book_tasks (id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL, seq INTEGER NOT NULL DEFAULT 0, phase TEXT NOT NULL, title TEXT NOT NULL,
+        format TEXT NOT NULL DEFAULT 'Both', done INTEGER NOT NULL DEFAULT 0, done_at INTEGER NOT NULL DEFAULT 0, done_by TEXT NOT NULL DEFAULT '', due_date TEXT NOT NULL DEFAULT '',
+        owner TEXT NOT NULL DEFAULT '', notes TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+    CREATE INDEX IF NOT EXISTS ix_btk_ws ON book_tasks(workspace_id, seq);
     CREATE TABLE IF NOT EXISTS workflows (id TEXT PRIMARY KEY, node_id TEXT NOT NULL, type TEXT NOT NULL, title TEXT NOT NULL, message TEXT NOT NULL DEFAULT '',
         status TEXT NOT NULL DEFAULT 'In progress', node_version INTEGER NOT NULL DEFAULT 1, due TEXT NOT NULL DEFAULT '',
         created_by TEXT NOT NULL, created_at INTEGER NOT NULL, completed_at INTEGER NOT NULL DEFAULT 0);
@@ -527,6 +538,13 @@ const SCENARIOS = [
     'academic' => ['label' => 'Course / School Assignments', 'icon' => '🎓', 'ref' => 'Course code / Class', 'tracker' => 'assignments',
                    'folders' => ['01 Syllabus & Schedule' => [], '02 Assignments' => ['Instructions & Rubrics' => [], 'Drafts' => []], '03 Submitted Work' => [], '04 Graded & Feedback' => [],
                                  '05 Class Notes' => [], '06 Readings & Resources' => [], '07 Exams & Quizzes' => ['Study Guides' => []]]],
+    'book'     => ['label' => 'Ebook / Paper Book Project', 'icon' => '📖', 'ref' => 'Working title / ISBN', 'tracker' => 'book',
+                   'folders' => ['01 Planning & Outline' => ['Book Proposal' => [], 'Research' => []], '02 Manuscript' => ['Drafts' => [], 'Revisions' => [], 'Final Manuscript' => []],
+                                 '03 Editorial' => ['Developmental Edit' => [], 'Copyedit' => [], 'Proofreading' => [], 'Beta Reader Feedback' => []],
+                                 '04 Design' => ['Cover - Ebook' => [], 'Cover - Print Wrap' => [], 'Interior Layout' => [], 'Images & Illustrations' => []],
+                                 '05 Front & Back Matter' => [], '06 Production Files' => ['Ebook (EPUB)' => [], 'Print (PDF)' => []],
+                                 '07 Publishing & Distribution' => ['ISBN & Copyright' => [], 'Metadata & Descriptions' => []],
+                                 '08 Marketing & Launch' => [], '09 Contracts & Permissions' => []]],
     'blank'    => ['label' => 'General Workspace', 'icon' => '🗂️', 'ref' => 'Reference', 'folders' => ['Documents' => []]],
 ];
 /* Assignment tracker (Course / School Assignments workspaces) */
@@ -534,6 +552,29 @@ const ASG_KINDS = ['Homework', 'Reading', 'Essay / Paper', 'Project', 'Lab', 'Di
 const ASG_STATUSES = ['Not started', 'In progress', 'Submitted', 'Graded', 'Excused'];
 const ASG_OPEN = ['Not started', 'In progress'];
 const ASG_PRIORITIES = ['Low', 'Normal', 'High'];
+/* Book project tracker (Ebook / Paper Book Project workspaces) */
+const BOOK_PARTS = ['Front matter', 'Body', 'Back matter'];
+const BOOK_CH_STATUSES = ['Outline', 'Drafting', 'Revising', 'Editing', 'Proofread', 'Final'];
+const BOOK_PHASES = ['Planning', 'Writing', 'Editing', 'Design & Formatting', 'Publishing', 'Marketing & Launch'];
+const BOOK_FORMATS = ['both' => 'Ebook and paperback / hardcover', 'ebook' => 'Ebook only', 'print' => 'Print only'];
+const BOOK_TASK_FORMATS = ['Both', 'Ebook', 'Print'];
+const BOOK_WORDS_PER_PAGE = 275;   // rough average for a 6" x 9" trade paperback
+/** Standard production checklist seeded into every new book workspace: [phase, title, format]. */
+const BOOK_SEED_TASKS = [
+    ['Planning', 'Define the audience, genre, and comparable titles', 'Both'], ['Planning', 'Outline the chapters', 'Both'], ['Planning', 'Set the word-count target and writing schedule', 'Both'],
+    ['Writing', 'Finish the first draft', 'Both'], ['Writing', 'Self-revision pass', 'Both'],
+    ['Editing', 'Developmental edit', 'Both'], ['Editing', 'Beta reader feedback', 'Both'], ['Editing', 'Copyedit', 'Both'], ['Editing', 'Proofread the final manuscript', 'Both'],
+    ['Design & Formatting', 'Front and back matter (title page, copyright, dedication, about the author)', 'Both'],
+    ['Design & Formatting', 'Ebook cover (front)', 'Ebook'], ['Design & Formatting', 'Format the ebook (EPUB) and validate it', 'Ebook'],
+    ['Design & Formatting', 'Choose trim size and paper; typeset the print interior', 'Print'], ['Design & Formatting', 'Print cover wrap (front, spine, back) sized to the final page count', 'Print'],
+    ['Design & Formatting', 'Order and review a printed proof copy', 'Print'],
+    ['Publishing', 'Get ISBNs (separate ISBN for each format)', 'Both'], ['Publishing', 'Register the copyright', 'Both'],
+    ['Publishing', 'Write the book description, keywords, and categories', 'Both'], ['Publishing', 'Set prices for each format and market', 'Both'],
+    ['Publishing', 'Upload the ebook to retailers (e.g., KDP, Apple Books, Kobo)', 'Ebook'], ['Publishing', 'Upload the print edition (e.g., KDP Print, IngramSpark)', 'Print'],
+    ['Publishing', 'Set the release date / pre-order', 'Both'],
+    ['Marketing & Launch', 'Launch plan and timeline', 'Both'], ['Marketing & Launch', 'Advance reader copies (ARCs) and reviews', 'Both'],
+    ['Marketing & Launch', 'Author website / book page and social posts', 'Both'], ['Marketing & Launch', 'Launch announcement to email list', 'Both'],
+];
 const DOC_TYPES = ['', 'Agreement', 'Correspondence', 'Deliverable', 'Invoice', 'Meeting Notes', 'Plan', 'Policy', 'Presentation', 'Proposal', 'Report', 'Specification', 'Template', 'Other'];
 
 function demo(): bool { return (bool)(settings()['demoMode'] ?? false); }
@@ -830,7 +871,7 @@ function purgeTree(array $n): void {
     purgeNode($n);
     $w = db()->prepare('SELECT id FROM workspaces WHERE root_id=?'); $w->execute([$n['id']]);
     foreach ($w->fetchAll(PDO::FETCH_COLUMN) as $wid) {   // workspace root purged → remove the workspace and its tracker data
-        db()->prepare('DELETE FROM assignments WHERE workspace_id=?')->execute([$wid]);
+        foreach (['assignments', 'book_chapters', 'book_tasks', 'book_meta'] as $t) db()->prepare("DELETE FROM $t WHERE workspace_id=?")->execute([$wid]);
         db()->prepare('DELETE FROM workspaces WHERE id=?')->execute([$wid]);
     }
 }
@@ -1756,7 +1797,8 @@ function handleContent(string $action, array $body, array $U, array $S): never {
         $wsCount = 0; foreach (db()->query('SELECT root_id FROM workspaces WHERE deleted_at=0')->fetchAll(PDO::FETCH_COLUMN) as $root) { if (nodePerm(nodeRow($root)) >= 1) $wsCount++; }
         $rec = db()->prepare('SELECT n.*, r.ts AS opened FROM recent r JOIN nodes n ON n.id=r.node_id WHERE r.user_id=? AND n.deleted_at=0 ORDER BY r.ts DESC LIMIT 8'); $rec->execute([$U['id']]);
         $notes = db()->prepare('SELECT id,text,link,ts,seen FROM notifications WHERE user_id=? ORDER BY id DESC LIMIT 6'); $notes->execute([$U['id']]);
-        $upcoming = asgUpcoming(14, 8);
+        $upcoming = array_merge(asgUpcoming(14, 8), bookUpcoming(14, 8));
+        usort($upcoming, fn($a, $b) => strcmp($a['dueDate'] . $a['dueTime'], $b['dueDate'] . $b['dueTime'])); $upcoming = array_slice($upcoming, 0, 10);
         ok(['myFiles' => (int)$own->fetchColumn(), 'sharedWithMe' => (int)$sh->fetchColumn(), 'sharedByMe' => (int)$byMe->fetchColumn(), 'collaborators' => (int)$collab->fetchColumn(),
             'pendingTasks' => (int)$tasks->fetchColumn(), 'workspaces' => $wsCount, 'myWorkflows' => $wfs->fetchAll(PDO::FETCH_KEY_PAIR),
             'usedBytes' => usedBytes($U['id']), 'quotaBytes' => quotaBytes($U), 'activity' => $act, 'assignments' => $upcoming,
@@ -1793,6 +1835,7 @@ function handleContent(string $action, array $body, array $U, array $S): never {
         db()->prepare('INSERT INTO workspaces(id,name,scenario,reference,description,status,root_id,owner_id,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)')
             ->execute([$id, $name, $sc, trim(cleanStr($body['reference'] ?? '', 120)), trim(cleanStr($body['description'] ?? '', 2000, true)), 'Active', $root, $U['id'], $now, $now]);
         seedTree($root, SCENARIOS[$sc]['folders'], $U['id'], $id);
+        if ((SCENARIOS[$sc]['tracker'] ?? '') === 'book') bookSeed($id, $U['id']);
         $cls = in_array($body['classification'] ?? '', CLASSIFICATIONS, true) ? $body['classification'] : 'Internal';
         db()->prepare('UPDATE nodes SET classification=? WHERE workspace_id=?')->execute([$cls, $id]);
         foreach ((array)($body['members'] ?? []) as $m) {
@@ -1820,6 +1863,102 @@ function handleContent(string $action, array $body, array $U, array $S): never {
         $m = db()->prepare('SELECT user_id FROM shares WHERE node_id=? AND user_id<>?'); $m->execute([$r['id'], $U['id']]);
         foreach ($m->fetchAll(PDO::FETCH_COLUMN) as $uid) notifyUser($uid, "{$U['name']} deleted the workspace “{$w['name']}”");
         audit('WORKSPACE_DELETED', $w['name'] . ' → recycle bin', 'success', null, $r['id']); ok(['recycleDays' => (int)$S['recycleDays']]);
+    }
+
+    /* ── Book project tracker (Ebook / Paper Book Project workspaces) ── */
+    case 'book.get': {
+        [$w, $root] = bookWorkspace($body, 1);
+        $d = db()->prepare("SELECT id,name FROM nodes WHERE workspace_id=? AND type='file' AND deleted_at=0 ORDER BY name COLLATE NOCASE LIMIT 2000"); $d->execute([$w['id']]);
+        ok(['workspace' => wsOut($w), 'canEdit' => nodePerm($root) >= 3, 'meta' => bookMetaOut(bookMeta($w['id'])), 'chapters' => array_map('bookChapterOut', bookChapters($w['id'])),
+            'tasks' => array_map('bookTaskOut', bookTasks($w['id'])), 'summary' => bookSummary($w['id']), 'docs' => $d->fetchAll(),
+            'lists' => ['parts' => BOOK_PARTS, 'statuses' => BOOK_CH_STATUSES, 'phases' => BOOK_PHASES, 'formats' => BOOK_FORMATS, 'taskFormats' => BOOK_TASK_FORMATS, 'wordsPerPage' => BOOK_WORDS_PER_PAGE]]);
+    }
+    case 'book.meta': {
+        [$w, $root] = bookWorkspace($body, 3); bookMeta($w['id']);
+        $pub = bookDate($body['publishDate'] ?? '', 'target publish date');
+        $fmt = isset(BOOK_FORMATS[$body['formats'] ?? '']) ? $body['formats'] : 'both';
+        db()->prepare('UPDATE book_meta SET target_words=?, publish_date=?, formats=?, genre=?, trim_size=?, author=?, updated_at=?, updated_by=? WHERE workspace_id=?')
+            ->execute([bookInt($body['targetWords'] ?? 0, 'Word-count target', 5000000), $pub, $fmt, trim(cleanStr($body['genre'] ?? '', 80)), trim(cleanStr($body['trimSize'] ?? '', 40)),
+                trim(cleanStr($body['author'] ?? '', 120)), time(), $U['id'], $w['id']]);
+        audit('BOOK_DETAILS_UPDATED', $w['name'], 'success', null, $root['id']); ok();
+    }
+    case 'book.chapter.save': {
+        [$w, $root] = bookWorkspace($body, 3);
+        $title = trim(cleanStr($body['title'] ?? '', 200)); if ($title === '') fail('Enter the chapter title.');
+        $part = in_array($body['part'] ?? '', BOOK_PARTS, true) ? $body['part'] : 'Body';
+        $status = in_array($body['status'] ?? '', BOOK_CH_STATUSES, true) ? $body['status'] : 'Outline';
+        $words = bookInt($body['words'] ?? 0, 'Word count', 1000000); $target = bookInt($body['targetWords'] ?? 0, 'Target words', 1000000);
+        $due = bookDate($body['dueDate'] ?? '', 'due date'); $doc = bookDoc($w, $body['docId'] ?? '');
+        $writer = trim(cleanStr($body['writer'] ?? '', 120)); $notes = trim(cleanStr($body['notes'] ?? '', 4000, true)); $now = time();
+        $id = cleanStr($body['id'] ?? '', 40);
+        if ($id !== '') {
+            $old = bookRow('book_chapters', $id, $w['id']);
+            db()->prepare('UPDATE book_chapters SET part=?,title=?,status=?,words=?,target_words=?,writer=?,due_date=?,node_id=?,notes=?,updated_by=?,updated_at=? WHERE id=?')
+                ->execute([$part, $title, $status, $words, $target, $writer, $due, $doc, $notes, $U['id'], $now, $id]);
+            audit('BOOK_CHAPTER_UPDATED', "$title — {$w['name']}" . ($old['status'] !== $status ? " (status {$old['status']} → $status)" : ''), 'success', null, $root['id']);
+        } else {
+            $c = db()->prepare('SELECT COUNT(*), COALESCE(MAX(seq),0) FROM book_chapters WHERE workspace_id=?'); $c->execute([$w['id']]); [$cnt, $max] = $c->fetch(PDO::FETCH_NUM);
+            if ((int)$cnt >= 1000) fail('A book can have up to 1,000 chapters and sections.');
+            $id = newId('bc');
+            db()->prepare('INSERT INTO book_chapters(id,workspace_id,seq,part,title,status,words,target_words,writer,due_date,node_id,notes,created_by,created_at,updated_by,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)')
+                ->execute([$id, $w['id'], (int)$max + 1, $part, $title, $status, $words, $target, $writer, $due, $doc, $notes, $U['id'], $now, $U['id'], $now]);
+            audit('BOOK_CHAPTER_ADDED', "$title — {$w['name']}", 'success', null, $root['id']);
+        }
+        ok(['id' => $id]);
+    }
+    case 'book.chapter.move': {
+        [$w, $root] = bookWorkspace($body, 3);
+        $ch = bookChapters($w['id']); $ids = array_column($ch, 'id'); $i = array_search(cleanStr($body['id'] ?? '', 40), $ids, true);
+        if ($i === false) fail('Chapter not found.', 404);
+        $j = $i + (($body['dir'] ?? '') === 'up' ? -1 : 1);
+        if ($j >= 0 && $j < count($ids)) { [$ids[$i], $ids[$j]] = [$ids[$j], $ids[$i]]; $u = db()->prepare('UPDATE book_chapters SET seq=? WHERE id=?'); foreach ($ids as $k => $cid) $u->execute([$k + 1, $cid]); }
+        ok();
+    }
+    case 'book.chapter.count': {   // word count from the linked document's extracted text
+        [$w, $root] = bookWorkspace($body, 3);
+        $c = bookRow('book_chapters', cleanStr($body['id'] ?? '', 40), $w['id']);
+        $n = $c['node_id'] !== '' ? nodeRow($c['node_id']) : null; if (!$n) fail('Link a document to this chapter first.');
+        $text = nodeText($n); if (trim($text) === '') fail('No readable text was found in “' . $n['name'] . '”. Word counts work with Word, text, and text-based PDF files.');
+        $words = preg_match_all("/[\p{L}\p{N}][\p{L}\p{N}'’\-]*/u", $text);
+        db()->prepare('UPDATE book_chapters SET words=?, updated_by=?, updated_at=? WHERE id=?')->execute([$words, $U['id'], time(), $c['id']]);
+        audit('BOOK_CHAPTER_UPDATED', "{$c['title']} — {$w['name']} (word count $words from {$n['name']})", 'success', null, $root['id']);
+        ok(['words' => $words, 'truncated' => mb_strlen($text) >= FSN_TEXT_MAX]);
+    }
+    case 'book.chapter.delete': {
+        [$w, $root] = bookWorkspace($body, 3); $c = bookRow('book_chapters', cleanStr($body['id'] ?? '', 40), $w['id']);
+        db()->prepare('DELETE FROM book_chapters WHERE id=?')->execute([$c['id']]);
+        audit('BOOK_CHAPTER_DELETED', "{$c['title']} — {$w['name']}", 'success', null, $root['id']); ok();
+    }
+    case 'book.task.save': {
+        [$w, $root] = bookWorkspace($body, 3);
+        $title = trim(cleanStr($body['title'] ?? '', 200)); if ($title === '') fail('Enter the task.');
+        $phase = in_array($body['phase'] ?? '', BOOK_PHASES, true) ? $body['phase'] : 'Planning';
+        $fmt = in_array($body['format'] ?? '', BOOK_TASK_FORMATS, true) ? $body['format'] : 'Both';
+        $due = bookDate($body['dueDate'] ?? '', 'due date'); $owner = trim(cleanStr($body['owner'] ?? '', 120)); $notes = trim(cleanStr($body['notes'] ?? '', 4000, true)); $now = time();
+        $id = cleanStr($body['id'] ?? '', 40);
+        if ($id !== '') {
+            bookRow('book_tasks', $id, $w['id']);
+            db()->prepare('UPDATE book_tasks SET phase=?,title=?,format=?,due_date=?,owner=?,notes=?,updated_at=? WHERE id=?')->execute([$phase, $title, $fmt, $due, $owner, $notes, $now, $id]);
+            audit('BOOK_TASK_UPDATED', "$title — {$w['name']}", 'success', null, $root['id']);
+        } else {
+            $c = db()->prepare('SELECT COUNT(*), COALESCE(MAX(seq),0) FROM book_tasks WHERE workspace_id=?'); $c->execute([$w['id']]); [$cnt, $max] = $c->fetch(PDO::FETCH_NUM);
+            if ((int)$cnt >= 500) fail('A book can have up to 500 checklist tasks.');
+            $id = newId('bt');
+            db()->prepare('INSERT INTO book_tasks(id,workspace_id,seq,phase,title,format,due_date,owner,notes,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)')
+                ->execute([$id, $w['id'], (int)$max + 1, $phase, $title, $fmt, $due, $owner, $notes, $now, $now]);
+            audit('BOOK_TASK_ADDED', "$title — {$w['name']}", 'success', null, $root['id']);
+        }
+        ok(['id' => $id]);
+    }
+    case 'book.task.toggle': {
+        [$w, $root] = bookWorkspace($body, 3); $t = bookRow('book_tasks', cleanStr($body['id'] ?? '', 40), $w['id']); $done = !empty($body['done']);
+        db()->prepare('UPDATE book_tasks SET done=?, done_at=?, done_by=?, updated_at=? WHERE id=?')->execute([$done ? 1 : 0, $done ? time() : 0, $done ? $U['id'] : '', time(), $t['id']]);
+        audit($done ? 'BOOK_TASK_DONE' : 'BOOK_TASK_REOPENED', "{$t['title']} — {$w['name']}", 'success', null, $root['id']); ok();
+    }
+    case 'book.task.delete': {
+        [$w, $root] = bookWorkspace($body, 3); $t = bookRow('book_tasks', cleanStr($body['id'] ?? '', 40), $w['id']);
+        db()->prepare('DELETE FROM book_tasks WHERE id=?')->execute([$t['id']]);
+        audit('BOOK_TASK_DELETED', "{$t['title']} — {$w['name']}", 'success', null, $root['id']); ok();
     }
 
     /* ── Assignment tracker (Course / School Assignments workspaces) ── */
@@ -2001,7 +2140,88 @@ function wsOut(array $w): array {
         'icon' => SCENARIOS[$w['scenario']]['icon'] ?? '🗂️', 'refLabel' => SCENARIOS[$w['scenario']]['ref'] ?? 'Reference', 'reference' => $w['reference'],
         'description' => $w['description'], 'status' => $w['status'], 'rootId' => $w['root_id'], 'owner' => userName($w['owner_id']), 'members' => (int)$m->fetchColumn() + 1,
         'files' => (int)$f->fetchColumn(), 'perm' => $r ? nodePerm($r) : 0, 'classification' => $r['classification'] ?? '', 'createdAt' => iso((int)$w['created_at']), 'updatedAt' => iso((int)$w['updated_at'])]
-        + (($t = SCENARIOS[$w['scenario']]['tracker'] ?? '') === 'assignments' ? ['tracker' => $t, 'assignments' => asgCounts($w['id'])] : ['tracker' => '']);
+        + match ($t = SCENARIOS[$w['scenario']]['tracker'] ?? '') { 'assignments' => ['tracker' => $t, 'assignments' => asgCounts($w['id'])], 'book' => ['tracker' => $t, 'book' => bookSummary($w['id'])], default => ['tracker' => ''] };
+}
+/* ── Book project tracker helpers ── */
+function bookWorkspace(array $body, int $need): array {
+    $w = workspaceRow(cleanStr($body['wsId'] ?? '', 40));
+    if (!$w || $w['deleted_at']) fail('Workspace not found.', 404);
+    if ((SCENARIOS[$w['scenario']]['tracker'] ?? '') !== 'book') fail('This workspace is not a book project.');
+    return [$w, loadNode($w['root_id'], $need, 'Workspace')];
+}
+function bookSeed(string $wsId, string $uid): void {
+    bookMeta($wsId); $now = time();
+    $ins = db()->prepare('INSERT INTO book_tasks(id,workspace_id,seq,phase,title,format,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)');
+    foreach (BOOK_SEED_TASKS as $i => [$ph, $t, $f]) $ins->execute([newId('bt'), $wsId, $i + 1, $ph, $t, $f, $now, $now]);
+}
+function bookMeta(string $wsId): array {
+    db()->prepare('INSERT OR IGNORE INTO book_meta(workspace_id) VALUES(?)')->execute([$wsId]);
+    $s = db()->prepare('SELECT * FROM book_meta WHERE workspace_id=?'); $s->execute([$wsId]); return $s->fetch();
+}
+function bookMetaOut(array $m): array {
+    return ['targetWords' => (int)$m['target_words'], 'publishDate' => $m['publish_date'], 'formats' => $m['formats'], 'formatsLabel' => BOOK_FORMATS[$m['formats']] ?? '',
+        'genre' => $m['genre'], 'trimSize' => $m['trim_size'], 'author' => $m['author']];
+}
+function bookChapters(string $wsId): array { $s = db()->prepare('SELECT * FROM book_chapters WHERE workspace_id=? ORDER BY seq, created_at'); $s->execute([$wsId]); return $s->fetchAll(); }
+function bookTasks(string $wsId): array { $s = db()->prepare('SELECT * FROM book_tasks WHERE workspace_id=? ORDER BY seq, created_at'); $s->execute([$wsId]); return $s->fetchAll(); }
+function bookRow(string $table, string $id, string $wsId): array {
+    $s = db()->prepare("SELECT * FROM $table WHERE id=? AND workspace_id=?"); $s->execute([$id, $wsId]); $r = $s->fetch();
+    if (!$r) fail($table === 'book_tasks' ? 'Task not found.' : 'Chapter not found.', 404); return $r;
+}
+function bookInt(mixed $v, string $label, int $max): int {
+    if ($v === null || $v === '') return 0;
+    if (!is_numeric($v) || (float)$v < 0 || (float)$v > $max) fail("$label must be a whole number from 0 to " . number_format($max) . '.');
+    return (int)round((float)$v);
+}
+function bookDate(mixed $v, string $label): string {
+    $v = trim((string)$v); if ($v === '') return '';
+    if (!preg_match('/^(\d{4})-(\d{2})-(\d{2})$/', $v, $m) || !checkdate((int)$m[2], (int)$m[3], (int)$m[1])) fail("Enter a valid $label.");
+    return $v;
+}
+function bookDoc(array $w, mixed $id): string {
+    $id = cleanStr($id ?? '', 40); if ($id === '') return '';
+    $n = nodeRow($id); if (!$n || $n['type'] !== 'file' || $n['workspace_id'] !== $w['id']) fail('Choose a document from this workspace.');
+    return $id;
+}
+function bookChapterOut(array $c): array {
+    $doc = $c['node_id'] !== '' ? nodeRow($c['node_id']) : null;
+    return ['id' => $c['id'], 'seq' => (int)$c['seq'], 'part' => $c['part'], 'title' => $c['title'], 'status' => $c['status'], 'words' => (int)$c['words'], 'targetWords' => (int)$c['target_words'],
+        'writer' => $c['writer'], 'dueDate' => $c['due_date'], 'docId' => $doc ? $doc['id'] : '', 'docName' => $doc ? $doc['name'] : '', 'hasText' => $doc ? $doc['text_enc'] !== '' : false,
+        'notes' => $c['notes'], 'overdue' => $c['status'] !== 'Final' && $c['due_date'] !== '' && $c['due_date'] < asgToday(), 'updatedAt' => iso((int)$c['updated_at']), 'updatedBy' => userName($c['updated_by'])];
+}
+function bookTaskOut(array $t): array {
+    return ['id' => $t['id'], 'seq' => (int)$t['seq'], 'phase' => $t['phase'], 'title' => $t['title'], 'format' => $t['format'], 'done' => (bool)$t['done'], 'doneAt' => iso((int)$t['done_at']),
+        'doneBy' => $t['done_by'] !== '' ? userName($t['done_by']) : '', 'dueDate' => $t['due_date'], 'owner' => $t['owner'], 'notes' => $t['notes'],
+        'overdue' => !$t['done'] && $t['due_date'] !== '' && $t['due_date'] < asgToday()];
+}
+/** Progress roll-up. Tasks for a format the book is not being published in are left out of the counts. */
+function bookSummary(string $wsId): array {
+    $m = bookMeta($wsId); $ch = bookChapters($wsId); $today = asgToday();
+    $skip = $m['formats'] === 'ebook' ? 'Print' : ($m['formats'] === 'print' ? 'Ebook' : '');
+    $tasks = array_values(array_filter(bookTasks($wsId), fn($t) => $t['format'] !== $skip));
+    $words = array_sum(array_map(fn($c) => (int)$c['words'], $ch)); $chTarget = array_sum(array_map(fn($c) => (int)$c['target_words'], $ch));
+    $target = (int)$m['target_words'] ?: $chTarget;
+    $by = array_fill_keys(BOOK_CH_STATUSES, 0); foreach ($ch as $c) if (isset($by[$c['status']])) $by[$c['status']]++;
+    $od = count(array_filter($ch, fn($c) => $c['status'] !== 'Final' && $c['due_date'] !== '' && $c['due_date'] < $today)) + count(array_filter($tasks, fn($t) => !$t['done'] && $t['due_date'] !== '' && $t['due_date'] < $today));
+    return ['words' => $words, 'targetWords' => $target, 'wordPct' => $target ? min(100, round($words / $target * 100, 1)) : null, 'pages' => (int)ceil($words / BOOK_WORDS_PER_PAGE),
+        'chapters' => count($ch), 'chaptersFinal' => $by['Final'], 'byStatus' => $by, 'tasks' => count($tasks), 'tasksDone' => count(array_filter($tasks, fn($t) => (bool)$t['done'])),
+        'overdue' => $od, 'publishDate' => $m['publish_date'], 'formats' => $m['formats']];
+}
+/** Chapters (not Final) and checklist tasks (not done) that are overdue or due within $days, across every book workspace the user can see. */
+function bookUpcoming(int $days, int $limit): array {
+    $types = array_keys(array_filter(SCENARIOS, fn($s) => ($s['tracker'] ?? '') === 'book')); if (!$types) return [];
+    $horizon = date('Y-m-d', strtotime(asgToday() . " +$days days")); $out = [];
+    $ws = db()->prepare('SELECT * FROM workspaces WHERE deleted_at=0 AND scenario IN (' . implode(',', array_fill(0, count($types), '?')) . ')'); $ws->execute($types);
+    $qc = db()->prepare("SELECT title, due_date, status FROM book_chapters WHERE workspace_id=? AND status<>'Final' AND due_date<>'' AND due_date<=? ORDER BY due_date LIMIT 20");
+    $qt = db()->prepare("SELECT title, due_date FROM book_tasks WHERE workspace_id=? AND done=0 AND due_date<>'' AND due_date<=? ORDER BY due_date LIMIT 20");
+    foreach ($ws->fetchAll() as $w) {
+        if (nodePerm(nodeRow($w['root_id'])) < 1) continue;
+        $base = ['dueTime' => '', 'status' => 'Not started', 'wsId' => $w['id'], 'wsName' => $w['name'], 'course' => $w['name'], 'icon' => SCENARIOS[$w['scenario']]['icon'], 'route' => 'book/' . $w['id']];
+        $qc->execute([$w['id'], $horizon]); foreach ($qc->fetchAll() as $c) $out[] = ['title' => $c['title'] . ' (' . $c['status'] . ')', 'dueDate' => $c['due_date'], 'kind' => 'Chapter'] + $base;
+        $qt->execute([$w['id'], $horizon]); foreach ($qt->fetchAll() as $t) $out[] = ['title' => $t['title'], 'dueDate' => $t['due_date'], 'kind' => 'Task'] + $base;
+    }
+    usort($out, fn($a, $b) => strcmp($a['dueDate'], $b['dueDate']));
+    return array_slice($out, 0, $limit);
 }
 /* ── Assignment tracker helpers ── */
 function asgToday(): string { return $GLOBALS['FSN_TODAY'] ?? gmdate('Y-m-d'); }
@@ -2895,6 +3115,15 @@ code.secret{display:inline-block;font:600 14px/1.4 ui-monospace,Consolas,monospa
 .due-rel{font-size:11.5px;font-weight:700;color:var(--muted)}.due-rel.warn{color:#8a5000}.due-rel.bad{color:var(--danger)}
 .asg-table tr.late td{background:#fff6f5}.asg-table tr.late:hover td{background:#fdeceb}.asg-table select.asg-status{width:auto;padding:3px 6px;font-size:12.5px}
 .stat-card.on{box-shadow:0 0 0 2px var(--primary) inset}
+.book-meta{display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin:-4px 0 14px}.book-meta .chip{font-size:11.5px;padding:3px 9px}.chip.late{background:#fdecea;color:var(--danger)}
+.pipeline{display:flex;gap:6px;flex-wrap:wrap;margin:-8px 0 18px}.pipe{flex:1;min-width:92px;border:1px solid var(--line);border-radius:8px;padding:6px 10px;background:#fff;display:flex;gap:7px;align-items:baseline}
+.pipe b{font-size:17px}.pipe span{font-size:12px;color:var(--muted)}.pipe.warn b{color:#8a5000}.pipe.ok b{color:var(--success)}
+.book-table tr.late td{background:#fff6f5}.book-table select.asg-status{width:auto;padding:3px 6px;font-size:12.5px}
+.phase-head{display:flex;justify-content:space-between;align-items:baseline;border-bottom:1px solid var(--line);padding:10px 2px 5px;margin-top:4px}
+.task-row{display:flex;gap:10px;align-items:center;padding:7px 4px;border-bottom:1px solid #eef1f5;cursor:pointer}.task-row:hover{background:#f7f9fc}
+.task-row input[type=checkbox]{width:17px;height:17px;flex:none;cursor:pointer}.task-row .tt{flex:1;min-width:0;font-size:13.5px}.task-row .tt .chip{margin-left:6px}
+.task-row .tm{display:flex;flex-direction:column;align-items:flex-end;gap:1px;white-space:nowrap}.task-row.done .tt>span:first-child{text-decoration:line-through;color:var(--muted)}
+.task-row.late{background:#fff6f5}.chip.fmt-ebook{background:#e8f1fb;color:var(--primary)}.chip.fmt-print{background:#fff4e0;color:#8a5000}
 .pill.ok{background:#e7f6ec;color:var(--success)}.pill.warn{background:#fff4e0;color:#8a5000}.pill.bad{background:#fdecea;color:var(--danger)}
 .mini td,.mini th{font-size:12.5px;padding:6px 7px}.mini select,.mini input{padding:4px 6px;width:auto}
 .audit-wrap{max-height:52vh;overflow:auto}.row-fail td{background:#fff6f5}
@@ -3016,7 +3245,7 @@ footer.app{text-align:center;color:var(--muted);font-size:11.5px;padding:16px}
       </aside>
       <main class="main-content" id="view" tabindex="-1" aria-live="polite"></main>
     </div>
-    <footer class="app">FileShareNow v1.2 • Secure multi-user content workspace (PHP / SQLite, AES-256-GCM encrypted at rest) • Developed by John H. Hinson III, PhD</footer>
+    <footer class="app">FileShareNow v1.3 • Secure multi-user content workspace (PHP / SQLite, AES-256-GCM encrypted at rest) • Developed by John H. Hinson III, PhD</footer>
   </div>
 </div>
 
@@ -3039,7 +3268,7 @@ var qrcode=function(){var t=function(t,r){var e=t,n=g[r],o=null,i=0,a=null,u=[],
 
 --FSN-ASSET:app.js--
 /* ═══════════════════════════════════════════════════
-   FileShareNow v1.2 — client
+   FileShareNow v1.3 — client
    Security layer carried over from ProposalGatewayHub-FED.
    All rendering uses DOM APIs (textContent), never HTML strings from data.
    ═══════════════════════════════════════════════════ */
@@ -3211,9 +3440,9 @@ function parseHash(){const h=location.hash.replace(/^#\/?/,'');const [v,...rest]
 function go(h){if(location.hash==='#/'+h)navigate();else location.hash='#/'+h}
 async function navigate(){
   if(!ACTIVE)return;closeMenu();route=parseHash();sel.clear();filterText='';
-  $$('.nav-item[data-view]').forEach(a=>a.classList.toggle('active',a.dataset.view===route.view||(route.view==='folder'&&a.dataset.view==='files')||(route.view==='assignments'&&a.dataset.view==='workspaces')));
+  $$('.nav-item[data-view]').forEach(a=>a.classList.toggle('active',a.dataset.view===route.view||(route.view==='folder'&&a.dataset.view==='files')||((route.view==='assignments'||route.view==='book')&&a.dataset.view==='workspaces')));
   const v=$('#view');v.textContent='';
-  const R={item:async v=>{v.append(el('p',{class:'muted',text:'Opening…'}));await openNode(route.arg)},dashboard:viewDashboard,files:viewFiles,folder:viewFiles,workspaces:viewWorkspaces,assignments:viewAssignments,shared:viewShared,favorites:viewFavorites,recent:viewRecent,tasks:viewTasks,recycle:viewRecycle,search:viewSearch,admin:viewAdmin};
+  const R={item:async v=>{v.append(el('p',{class:'muted',text:'Opening…'}));await openNode(route.arg)},dashboard:viewDashboard,files:viewFiles,folder:viewFiles,workspaces:viewWorkspaces,assignments:viewAssignments,book:viewBook,shared:viewShared,favorites:viewFavorites,recent:viewRecent,tasks:viewTasks,recycle:viewRecycle,search:viewSearch,admin:viewAdmin};
   const fn=R[route.view]||viewDashboard;reloadView=async()=>{const y=scrollY;v.textContent='';try{await fn(v)}catch(e){oops(e)}scrollTo(0,y)};
   try{await fn(v)}catch(e){if(e.status!==401&&e.status!==423){v.append(el('div',{class:'empty'},el('div',{class:'big',text:'⚠️'}),el('b',{text:'This page could not be loaded'}),el('p',{text:e.message})),el('div',{class:'row',style:'justify-content:center'},el('a',{class:'btn',href:'#/files',text:'Go to My Files'})))}}
   ping();
@@ -3222,7 +3451,7 @@ function pageHead(v,title,sub,actions){const h=el('div',{class:'action-bar'},el(
 function updateQuota(d){if(d.quotaBytes==null)return;{const pct=d.quotaBytes?Math.min(100,d.usedBytes/d.quotaBytes*100):0;const b=$('#quotaBar');b.firstChild.style.width=pct.toFixed(1)+'%';b.className='bar'+(pct>90?' bad':pct>75?' warn':'');$('#quotaText').textContent=`${fmtSize(d.usedBytes)} of ${fmtSize(d.quotaBytes)} used`}}
 
 /* ════════════ DASHBOARD ════════════ */
-const EVENT_TEXT={ASSIGNMENT_ADDED:['📚','added the assignment'],ASSIGNMENT_UPDATED:['📚','updated the assignment'],ASSIGNMENT_DELETED:['🗑️','deleted the assignment'],FILE_UPLOADED:['⬆️','uploaded'],FILE_NEW_VERSION:['🔄','uploaded a new version of'],FILE_EDITED:['✏️','edited'],FILE_CREATED:['🆕','created'],FILE_DOWNLOADED:['⬇️','downloaded'],FILE_VIEWED:['👁️','viewed'],
+const EVENT_TEXT={BOOK_CHAPTER_ADDED:['📖','added the chapter'],BOOK_CHAPTER_UPDATED:['📖','updated the chapter'],BOOK_CHAPTER_DELETED:['🗑️','deleted the chapter'],BOOK_TASK_ADDED:['☑️','added the book task'],BOOK_TASK_UPDATED:['☑️','updated the book task'],BOOK_TASK_DONE:['✅','completed the book task'],BOOK_TASK_REOPENED:['↩️','reopened the book task'],BOOK_TASK_DELETED:['🗑️','deleted the book task'],BOOK_DETAILS_UPDATED:['📖','updated the book details for'],ASSIGNMENT_ADDED:['📚','added the assignment'],ASSIGNMENT_UPDATED:['📚','updated the assignment'],ASSIGNMENT_DELETED:['🗑️','deleted the assignment'],FILE_UPLOADED:['⬆️','uploaded'],FILE_NEW_VERSION:['🔄','uploaded a new version of'],FILE_EDITED:['✏️','edited'],FILE_CREATED:['🆕','created'],FILE_DOWNLOADED:['⬇️','downloaded'],FILE_VIEWED:['👁️','viewed'],
   ITEM_RENAMED:['✏️','renamed'],ITEM_MOVED:['📦','moved'],ITEM_COPIED:['📑','copied'],ITEM_DELETED:['🗑️','deleted'],ITEM_RESTORED:['♻️','restored'],FOLDER_CREATED:['📁','created folder'],
   SHARE_GRANTED:['🤝','shared'],SHARE_REMOVED:['🚫','removed sharing on'],LINK_CREATED:['🔗','created a public link for'],LINK_REVOKED:['⛔','turned off a link for'],LINK_DOWNLOADED:['🌐','(external) downloaded'],LINK_OPENED:['🌐','(external) opened'],
   COMMENT_ADDED:['💬','commented on'],WORKFLOW_STARTED:['🔁','started a workflow on'],WORKFLOW_COMPLETED:['✅','completed a workflow on'],DOCUMENT_SIGNED:['✍️','signed'],TASK_APPROVED:['✅','approved'],TASK_REJECTED:['❌','rejected'],TASK_REVIEWED:['📋','reviewed'],
@@ -3242,8 +3471,8 @@ async function viewDashboard(v){
   const rec=el('div',{class:'panel'},el('h3',{},'Recently opened',el('a',{href:'#/recent',class:'tiny',text:'See all'})));
   if(!d.recent.length)rec.append(el('p',{class:'muted small',text:'Nothing opened yet.'}));
   d.recent.forEach(it=>rec.append(el('div',{class:'activity-item',style:'cursor:pointer',onclick:()=>openNode(it.id,it.type)},el('div',{class:'activity-icon',text:fileIcon(it)}),el('div',{style:'min-width:0'},el('div',{class:'activity-text',style:'font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap',text:it.name}),el('div',{class:'activity-time',text:fmtRel(it.openedAt)})))));
-  if(d.assignments&&d.assignments.length){const ap=el('div',{class:'panel'},el('h3',{},'Upcoming assignments',el('span',{class:'tiny muted',text:'Next 14 days and overdue'})));
-    d.assignments.forEach(a=>{const di=dueInfo(a);ap.append(el('div',{class:'activity-item',style:'cursor:pointer',onclick:()=>go('assignments/'+a.wsId)},el('div',{class:'activity-icon',text:a.icon||'🎓'}),
+  if(d.assignments&&d.assignments.length){const ap=el('div',{class:'panel'},el('h3',{},'Upcoming deadlines',el('span',{class:'tiny muted',text:'Next 14 days and overdue'})));
+    d.assignments.forEach(a=>{const di=dueInfo(a);ap.append(el('div',{class:'activity-item',style:'cursor:pointer',onclick:()=>go(a.route||'assignments/'+a.wsId)},el('div',{class:'activity-icon',text:a.icon||'🎓'}),
       el('div',{style:'min-width:0;flex:1'},el('div',{class:'activity-text',style:'font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap',text:a.title}),
         el('div',{class:'activity-time'},(a.course||a.wsName)+' · '+di.text+' ',el('span',{class:'due-rel '+di.cls,text:di.rel})))))});
     right.append(ap)}
@@ -3286,6 +3515,7 @@ async function viewFiles(v){
 function wsBanner(w){const b=el('div',{class:'ws-banner'},el('div',{class:'wi',text:w.icon}),el('div',{class:'wb'},el('b',{text:w.name}),el('div',{class:'tiny muted',text:w.scenarioLabel+' workspace'+(w.description?' — '+w.description:'')}),
   el('dl',{},el('div',{},el('dt',{text:w.refLabel+':'}),el('dd',{text:w.reference||'—'})),el('div',{},el('dt',{text:'Status:'}),el('dd',{text:w.status})),el('div',{},el('dt',{text:'Owner:'}),el('dd',{text:w.owner})),el('div',{},el('dt',{text:'Members:'}),el('dd',{text:String(w.members)})),el('div',{},el('dt',{text:'Documents:'}),el('dd',{text:String(w.files)})))));
   const acts=[];
+  if(w.tracker==='book'){const b=w.book||{};acts.push(el('button',{class:'btn btn-sm btn-primary',onclick:()=>go('book/'+w.id)},`📖 Book plan (${(b.words||0).toLocaleString()} words · ${b.tasksDone||0}/${b.tasks||0} tasks)`))}
   if(w.tracker==='assignments'){const c=w.assignments||{};acts.push(el('button',{class:'btn btn-sm btn-primary',onclick:()=>go('assignments/'+w.id)},'📚 Assignments'+(c.open?` (${c.open} open${c.overdue?', '+c.overdue+' overdue':''})`:'')))}
   if(w.perm>=4)acts.push(el('button',{class:'btn btn-sm',onclick:()=>openDetails(w.rootId,'share')},'👥 Members'),el('button',{class:'btn btn-sm',onclick:()=>editWorkspace(w)},'Edit'),el('button',{class:'btn btn-sm btn-danger-ghost',onclick:()=>deleteWorkspace(w)},'🗑 Delete'));
   if(acts.length)b.append(el('div',{class:'row'},...acts));
@@ -3580,12 +3810,13 @@ async function viewSearch(v){const q=route.q.get('q')||'',content=route.q.get('c
 /* ── Workspaces (business workspaces from business scenarios) ── */
 async function viewWorkspaces(v){const d=await api('ws.list');
   pageHead(v,'Business workspaces','Governed workspaces that group the content, people, and tasks for a project, case, contract, or customer.',[can('createWorkspace')?el('button',{class:'btn btn-primary',onclick:newWorkspace},'+ New workspace'):null]);
-  if(!d.items.length){v.append(el('div',{class:'empty'},el('div',{class:'big',text:'🗂️'}),el('b',{text:'No workspaces yet'}),el('p',{text:can('createWorkspace')?'Create one from a business scenario: Project, Sales Opportunity, Contract, Employee File, Customer Case, Proposal, or Course / School Assignments.':'You will see workspaces here when someone adds you to one.'})));return}
+  if(!d.items.length){v.append(el('div',{class:'empty'},el('div',{class:'big',text:'🗂️'}),el('b',{text:'No workspaces yet'}),el('p',{text:can('createWorkspace')?'Create one from a business scenario: Project, Sales Opportunity, Contract, Employee File, Customer Case, Proposal, Course / School Assignments, or Ebook / Paper Book Project.':'You will see workspaces here when someone adds you to one.'})));return}
   const q=el('input',{class:'inp',placeholder:'Filter workspaces','aria-label':'Filter workspaces',style:'max-width:320px;margin-bottom:12px'});v.append(q);
   const g=el('div',{class:'ws-grid'});v.append(g);
   const draw=()=>{g.textContent='';d.items.filter(w=>!q.value||[w.name,w.reference,w.scenarioLabel,w.status].join(' ').toLowerCase().includes(q.value.toLowerCase())).forEach(w=>g.append(wsCardWrap(w,el('button',{type:'button',class:'ws-card',onclick:()=>go('folder/'+w.rootId)},el('div',{class:'wi',text:w.icon}),el('h4',{text:w.name}),
     el('div',{class:'tiny muted',text:w.scenarioLabel}),el('dl',{},el('dt',{text:w.refLabel}),el('dd',{text:w.reference||'—'}),el('dt',{text:'Status'}),el('dd',{text:w.status}),el('dt',{text:'Owner'}),el('dd',{text:w.owner}),el('dt',{text:'Members'}),el('dd',{text:String(w.members)}),el('dt',{text:'Documents'}),el('dd',{text:String(w.files)}),
-    w.tracker==='assignments'?el('dt',{text:'Assignments'}):null,w.tracker==='assignments'?el('dd',{text:`${w.assignments.open} open`+(w.assignments.overdue?` · ${w.assignments.overdue} overdue`:'')+(w.assignments.grade!=null?` · ${w.assignments.grade}%`:''),style:w.assignments.overdue?'color:var(--danger);font-weight:700':null}):null)))))};
+    w.tracker==='assignments'?el('dt',{text:'Assignments'}):null,w.tracker==='assignments'?el('dd',{text:`${w.assignments.open} open`+(w.assignments.overdue?` · ${w.assignments.overdue} overdue`:'')+(w.assignments.grade!=null?` · ${w.assignments.grade}%`:''),style:w.assignments.overdue?'color:var(--danger);font-weight:700':null}):null,
+    w.tracker==='book'?el('dt',{text:'Progress'}):null,w.tracker==='book'?el('dd',{text:`${w.book.words.toLocaleString()} words`+(w.book.wordPct!=null?` (${w.book.wordPct}%)`:'')+` · ${w.book.tasksDone}/${w.book.tasks} tasks`,style:w.book.overdue?'color:var(--danger);font-weight:700':null}):null)))))};
   q.oninput=draw;draw()}
 async function newWorkspace(){if(!can('createWorkspace'))return;let dir;try{dir=await api('directory.users')}catch(e){return oops(e)}
   let scen='project';const sg=el('div',{class:'scen-grid'});const drawS=()=>{sg.textContent='';Object.entries(SCENARIOS).forEach(([k,s])=>sg.append(el('button',{type:'button',class:'scen'+(k===scen?' on':''),onclick:()=>{scen=k;drawS();$('label[for=dlg_reference]').textContent=SCENARIOS[k].ref}},el('span',{text:s.icon}),s.label)))};drawS();
@@ -3598,13 +3829,13 @@ async function newWorkspace(){if(!can('createWorkspace'))return;let dir;try{dir=
     onSubmit:async(v,form)=>{const r=await api('ws.create',{scenario:scen,name:v.name,reference:v.reference,classification:v.classification,description:v.description,members});toast('Workspace created.');go('folder/'+r.rootId)}});
   const dlg=$('#dlgCard form');if(dlg){const anchor=dlg.querySelector('.msg');dlg.insertBefore(el('div',{class:'field'},el('label',{text:'Members (Editors by default)'}),pick,ml),anchor)}
   await pr}
-function wsCardWrap(w,card){if(w.perm<4&&w.tracker!=='assignments')return card;
+function wsCardWrap(w,card){if(w.perm<4&&!w.tracker)return card;
   const more=el('button',{type:'button',class:'icon-btn ws-more','aria-label':'Actions for '+w.name,text:'⋯',onclick:e=>{e.stopPropagation();showMenu(e.currentTarget,[
-    {icon:'📂',label:'Open',act:()=>go('folder/'+w.rootId)},w.tracker==='assignments'?{icon:'📚',label:'Assignments',act:()=>go('assignments/'+w.id)}:null,
+    {icon:'📂',label:'Open',act:()=>go('folder/'+w.rootId)},w.tracker==='assignments'?{icon:'📚',label:'Assignments',act:()=>go('assignments/'+w.id)}:null,w.tracker==='book'?{icon:'📖',label:'Book plan',act:()=>go('book/'+w.id)}:null,
     w.perm>=4?{icon:'✏️',label:'Edit',act:()=>editWorkspace(w)}:null,w.perm>=4?'-':null,w.perm>=4?{icon:'🗑️',label:'Delete workspace',danger:true,act:()=>deleteWorkspace(w)}:null])}});
   return el('div',{class:'ws-card-wrap'},card,more)}
 async function deleteWorkspace(w){if(w.perm<4)return;
-  const parts=[w.files+' document'+(w.files===1?'':'s')];if(w.tracker==='assignments'&&w.assignments)parts.push(w.assignments.total+' assignment'+(w.assignments.total===1?'':'s'));if(w.members>1)parts.push((w.members-1)+' other member'+(w.members===2?'':'s'));
+  const parts=[w.files+' document'+(w.files===1?'':'s')];if(w.tracker==='assignments'&&w.assignments)parts.push(w.assignments.total+' assignment'+(w.assignments.total===1?'':'s'));if(w.tracker==='book'&&w.book)parts.push(w.book.chapters+' chapter'+(w.book.chapters===1?'':'s'),w.book.tasks+' checklist task'+(w.book.tasks===1?'':'s'));if(w.members>1)parts.push((w.members-1)+' other member'+(w.members===2?'':'s'));
   const body=el('div',{},el('p',{text:`“${w.name}” and everything in it (${parts.join(', ')}) will move to the recycle bin. Members lose access right away.`}),
     el('p',{class:'small muted',text:`You or an administrator can restore it from the Recycle bin within ${settings.recycleDays||93} days; after that it is permanently deleted. Items under legal hold or retention block deletion.`}));
   await openDialog({title:'Delete workspace',danger:true,submit:'Delete workspace',body,fields:[{name:'confirm',label:'Type the workspace name to confirm',required:true,full:1,max:200,placeholder:w.name}],
@@ -3613,6 +3844,100 @@ async function deleteWorkspace(w){if(w.perm<4)return;
 async function editWorkspace(w){await openDialog({title:'Edit workspace — '+w.name,submit:'Save',fields:[{name:'reference',label:w.refLabel,value:w.reference,max:120},{name:'status',label:'Status',type:'select',options:['Active','On hold','Closed','Archived'].map(s=>[s,s]),value:w.status},{name:'description',label:'Description',type:'textarea',full:1,value:w.description,max:2000}],
   onSubmit:async v=>{await api('ws.update',{id:w.id,...v});toast('Workspace updated.');reloadView()}});
 }
+
+/* ── Book project (Ebook / Paper Book Project workspaces) ── */
+const fmtN=n=>(+n||0).toLocaleString();
+const bookDue=(date,open)=>dueInfo({dueDate:date,dueTime:'',status:open?'Not started':'Done'});
+const BOOK_STATUS_CLS={Outline:'',Drafting:'warn',Revising:'warn',Editing:'warn',Proofread:'ok',Final:'ok'};
+let bookFmtFilter='';
+async function viewBook(v){
+  const wsId=route.arg;const d=await api('book.get',{wsId});const w=d.workspace,m=d.meta,s=d.summary,L=d.lists;
+  pageHead(v,w.icon+' '+w.name,'Book project'+(m.author?' by '+m.author:'')+(w.reference?' — '+w.reference:''),[el('button',{class:'btn',onclick:()=>go('folder/'+w.rootId)},'📁 Book files'),
+    d.chapters.length?el('button',{class:'btn',onclick:()=>bookCsv(d)},'⬇ Export outline'):null,d.canEdit?el('button',{class:'btn',onclick:()=>editBookMeta(d)},'⚙ Book details'):null,
+    d.canEdit?el('button',{class:'btn btn-primary',onclick:()=>editChapter(d,null)},'+ Add chapter'):null]);
+  const pub=m.publishDate?bookDue(m.publishDate,true):null;
+  v.append(el('div',{class:'book-meta'},el('span',{class:'chip',text:m.formatsLabel}),m.genre?el('span',{class:'chip',text:m.genre}):null,m.trimSize?el('span',{class:'chip',text:'Trim '+m.trimSize}):null,
+    pub?el('span',{class:'chip'+(pub.cls==='bad'?' late':''),text:'Target publish: '+pub.text+(pub.rel?' · '+pub.rel.replace('Due ','').replace('late','past'):'')}):el('span',{class:'tiny muted',text:d.canEdit?'Set the word target, formats, and publish date in ⚙ Book details.':''})));
+  const card=(val,label,cls,extra)=>el('div',{class:'stat-card '+(cls||''),style:'cursor:default'},el('div',{class:'stat-value',text:String(val)}),el('div',{class:'stat-label',text:label}),extra||null);
+  const bar=pct=>el('div',{class:'bar',style:'margin:8px 0 0'},el('span',{style:'width:'+Math.min(100,pct||0)+'%'}));
+  v.append(el('div',{class:'stats-grid'},
+    card(fmtN(s.words),s.targetWords?`Words · ${s.wordPct}% of ${fmtN(s.targetWords)} target`:'Words written (no target set)',s.wordPct>=100?'c-green':'',s.targetWords?bar(s.wordPct):null),
+    card('≈ '+fmtN(s.pages),'Print pages (≈'+L.wordsPerPage+' words/page)','c-purple'),
+    card(s.chaptersFinal+' / '+s.chapters,'Chapters final','c-green',s.chapters?bar(s.chaptersFinal/s.chapters*100):null),
+    card(s.tasksDone+' / '+s.tasks,'Production checklist','c-amber',s.tasks?bar(s.tasksDone/s.tasks*100):null),
+    card(s.overdue,'Overdue items',s.overdue?'c-red':'')));
+  if(s.chapters)v.append(el('div',{class:'pipeline'},...L.statuses.map(st=>el('div',{class:'pipe '+(BOOK_STATUS_CLS[st]||'')},el('b',{text:String(s.byStatus[st]||0)}),el('span',{text:st})))));
+
+  /* Manuscript */
+  const mp=el('div',{class:'panel'},el('h3',{},'Manuscript',d.canEdit?el('button',{class:'btn btn-sm',onclick:()=>editChapter(d,null)},'+ Add chapter'):null));v.append(mp);
+  if(!d.chapters.length)mp.append(el('p',{class:'muted small',text:d.canEdit?'Add chapters (and front or back matter such as a preface or appendix). Link each one to its manuscript file in this workspace to count words automatically.':'No chapters yet.'}));
+  else{const t=el('table',{class:'list book-table'},el('thead',{},el('tr',{},el('th',{class:'num',text:'#'}),el('th',{text:'Chapter'}),el('th',{text:'Status'}),el('th',{class:'num',text:'Words'}),el('th',{class:'hide-sm',text:'Writer'}),el('th',{text:'Due'}),el('th',{class:'hide-sm',text:'Document'}),el('th',{class:'ic'}))));const tb=el('tbody');
+    let n=0;d.chapters.forEach((c,i)=>{const di=bookDue(c.dueDate,c.status!=='Final');if(c.part==='Body')n++;
+      const st=d.canEdit?el('select',{class:'inp asg-status','aria-label':'Status for '+c.title,onclick:e=>e.stopPropagation()}):el('span',{class:'pill '+(BOOK_STATUS_CLS[c.status]||''),text:c.status});
+      if(d.canEdit){L.statuses.forEach(x=>st.add(new Option(x,x,false,x===c.status)));st.onchange=async()=>{try{await api('book.chapter.save',{wsId,...chFields(c),status:st.value});toast('Status updated.');reloadView()}catch(e){oops(e);st.value=c.status}}}
+      const pct=c.targetWords?Math.min(100,c.words/c.targetWords*100):null;
+      const more=el('button',{type:'button',class:'icon-btn','aria-label':'More actions for '+c.title,text:'⋯',onclick:e=>{e.stopPropagation();showMenu(e.currentTarget,[
+        {icon:d.canEdit?'✏️':'👁',label:d.canEdit?'Edit':'View details',act:()=>editChapter(d,c)},
+        d.canEdit&&c.docId?{icon:'🔢',label:'Count words from document',act:()=>countWords(wsId,c)}:null,
+        d.canEdit&&i>0?{icon:'⬆',label:'Move up',act:()=>moveChapter(wsId,c,'up')}:null,d.canEdit&&i<d.chapters.length-1?{icon:'⬇',label:'Move down',act:()=>moveChapter(wsId,c,'down')}:null,
+        c.docId?{icon:'📄',label:'Open document',act:()=>openNode(c.docId,'file')}:null,
+        d.canEdit?'-':null,d.canEdit?{icon:'🗑️',label:'Delete',danger:true,act:async()=>{if(!await confirmDanger('Delete chapter',`Delete “${c.title}” from the outline? The linked document is not affected.`))return;try{await api('book.chapter.delete',{wsId,id:c.id});toast('Chapter deleted.');reloadView()}catch(err){oops(err)}}}:null])}});
+      tb.append(el('tr',{class:c.overdue?'late':'',onclick:()=>editChapter(d,c)},el('td',{class:'num muted',text:c.part==='Body'?String(n):'—'}),
+        el('td',{class:'nm'},c.title,c.part!=='Body'?el('span',{class:'chip',style:'margin-left:6px',text:c.part}):null),el('td',{},st),
+        el('td',{class:'num'},el('div',{text:fmtN(c.words)+(c.targetWords?' / '+fmtN(c.targetWords):'')}),pct!=null?el('div',{class:'bar',style:'height:4px;margin:3px 0 0;min-width:70px'},el('span',{style:'width:'+pct+'%'})):null),
+        el('td',{class:'hide-sm small',text:c.writer||'—'}),el('td',{style:'white-space:nowrap'},el('div',{class:'small',text:c.dueDate?di.text:'—'}),di.rel?el('div',{class:'due-rel '+di.cls,text:di.rel}):null),
+        el('td',{class:'hide-sm small'},c.docId?el('a',{text:c.docName,onclick:e=>{e.stopPropagation();openNode(c.docId,'file')}}):el('span',{class:'muted',text:'—'})),el('td',{class:'ic'},more)))});
+    t.append(tb);mp.append(el('div',{class:'table-wrap'},t))}
+
+  /* Production checklist */
+  const skip=m.formats==='ebook'?'Print':m.formats==='print'?'Ebook':'';
+  const cp=el('div',{class:'panel'});v.append(cp);
+  const fsel=el('select',{class:'inp',style:'width:auto;font-size:13px;padding:4px 8px','aria-label':'Show tasks for'});[['','All formats'],['Ebook','Ebook tasks'],['Print','Print tasks']].forEach(([k,l])=>fsel.add(new Option(l,k,false,k===bookFmtFilter)));
+  cp.append(el('h3',{},'Production checklist',el('div',{class:'row'},fsel,d.canEdit?el('button',{class:'btn btn-sm',onclick:()=>editBookTask(d,null)},'+ Add task'):null)));
+  const host=el('div');cp.append(host);
+  const drawTasks=()=>{host.textContent='';const vis=d.tasks.filter(t=>t.format!==skip&&(!bookFmtFilter||t.format===bookFmtFilter||t.format==='Both'));
+    const hidden=d.tasks.filter(t=>t.format===skip).length;if(hidden)host.append(el('p',{class:'tiny muted',style:'margin-bottom:8px',text:`${hidden} ${skip.toLowerCase()}-only task${hidden===1?' is':'s are'} hidden because this book is ${m.formatsLabel.toLowerCase()}. Change it in ⚙ Book details.`}));
+    if(!vis.length){host.append(el('p',{class:'muted small',text:'No tasks.'}));return}
+    L.phases.concat([...new Set(vis.map(t=>t.phase))].filter(p=>!L.phases.includes(p))).forEach(ph=>{const ts=vis.filter(t=>t.phase===ph);if(!ts.length)return;
+      host.append(el('div',{class:'phase-head'},el('b',{text:ph}),el('span',{class:'tiny muted',text:ts.filter(t=>t.done).length+' / '+ts.length+' done'})));
+      ts.forEach(t=>{const di=bookDue(t.dueDate,!t.done);const cb=el('input',{type:'checkbox',checked:t.done,disabled:!d.canEdit,'aria-label':'Done: '+t.title});
+        cb.onclick=e=>e.stopPropagation();cb.onchange=async()=>{try{await api('book.task.toggle',{wsId,id:t.id,done:cb.checked});reloadView()}catch(e){oops(e);cb.checked=!cb.checked}};
+        const more=d.canEdit?el('button',{type:'button',class:'icon-btn','aria-label':'More actions for '+t.title,text:'⋯',onclick:e=>{e.stopPropagation();showMenu(e.currentTarget,[{icon:'✏️',label:'Edit',act:()=>editBookTask(d,t)},'-',
+          {icon:'🗑️',label:'Delete',danger:true,act:async()=>{if(!await confirmDanger('Delete task',`Delete “${t.title}” from the checklist?`))return;try{await api('book.task.delete',{wsId,id:t.id});toast('Task deleted.');reloadView()}catch(err){oops(err)}}}])}}):null;
+        host.append(el('div',{class:'task-row'+(t.done?' done':'')+(t.overdue?' late':''),onclick:()=>d.canEdit?editBookTask(d,t):null},cb,
+          el('div',{class:'tt'},el('span',{text:t.title}),t.format!=='Both'?el('span',{class:'chip fmt-'+t.format.toLowerCase(),text:t.format}):null,t.notes?el('div',{class:'tiny muted',text:t.notes}):null),
+          el('div',{class:'tm'},t.owner?el('span',{class:'tiny muted',text:t.owner}):null,t.done?el('span',{class:'tiny muted',text:'✓ '+(t.doneBy||'')+' '+fmtRel(t.doneAt)}):t.dueDate?el('span',{class:'due-rel '+di.cls,text:di.rel||di.text}):null),more||el('span')))})})};
+  fsel.onchange=()=>{bookFmtFilter=fsel.value;drawTasks()};drawTasks()}
+const chFields=c=>({id:c.id,part:c.part,title:c.title,status:c.status,words:c.words,targetWords:c.targetWords,writer:c.writer,dueDate:c.dueDate,docId:c.docId,notes:c.notes});
+async function editChapter(d,c){const ro=!d.canEdit,wsId=d.workspace.id,L=d.lists;
+  return openDialog({title:ro?'Chapter — '+c.title:c?'Edit chapter':'New chapter',wide:true,submit:ro?'':(c?'Save':'Add chapter'),cancel:ro?'Close':'Cancel',
+    fields:[{name:'title',label:'Title',required:true,full:1,max:200,value:c?.title||'',placeholder:'e.g., Chapter 1 — The Call'},
+      {name:'part',label:'Section',type:'select',options:L.parts.map(x=>[x,x]),value:c?.part||'Body'},{name:'status',label:'Status',type:'select',options:L.statuses.map(x=>[x,x]),value:c?.status||'Outline'},
+      {name:'words',label:'Words written',type:'number',min:0,value:c?.words??0,hint:c?.docId?'Or use ⋯ → Count words from document.':'Link a document below to count words automatically.'},{name:'targetWords',label:'Target words',type:'number',min:0,value:c?.targetWords||''},
+      {name:'writer',label:'Writer / owner',max:120,value:c?.writer||''},{name:'dueDate',label:'Due date',type:'date',value:c?.dueDate||''},
+      {name:'docId',label:'Manuscript document',type:'select',full:1,options:[['','— None —'],...d.docs.map(x=>[x.id,x.name])],value:c?.docId||''},
+      {name:'notes',label:'Notes / synopsis',type:'textarea',full:1,max:4000,value:c?.notes||''}],
+    onSubmit:ro?null:async v=>{await api('book.chapter.save',{wsId,id:c?.id||'',...v});toast(c?'Chapter saved.':'Chapter added.');reloadView()}})}
+async function countWords(wsId,c){try{const r=await api('book.chapter.count',{wsId,id:c.id});toast(`${c.title}: ${fmtN(r.words)} words`+(r.truncated?' (document text was truncated; count may be low)':''));reloadView()}catch(e){oops(e)}}
+async function moveChapter(wsId,c,dir){try{await api('book.chapter.move',{wsId,id:c.id,dir});reloadView()}catch(e){oops(e)}}
+async function editBookTask(d,t){const wsId=d.workspace.id,L=d.lists;
+  return openDialog({title:t?'Edit task':'New checklist task',wide:true,submit:t?'Save':'Add task',
+    fields:[{name:'title',label:'Task',required:true,full:1,max:200,value:t?.title||''},{name:'phase',label:'Phase',type:'select',options:L.phases.map(x=>[x,x]),value:t?.phase||'Planning'},
+      {name:'format',label:'Applies to',type:'select',options:L.taskFormats.map(x=>[x,x==='Both'?'Ebook and print':x+' only']),value:t?.format||'Both'},
+      {name:'dueDate',label:'Due date',type:'date',value:t?.dueDate||''},{name:'owner',label:'Owner',max:120,value:t?.owner||'',placeholder:'e.g., cover designer'},
+      {name:'notes',label:'Notes',type:'textarea',full:1,max:4000,value:t?.notes||''}],
+    onSubmit:async v=>{await api('book.task.save',{wsId,id:t?.id||'',...v});toast(t?'Task saved.':'Task added.');reloadView()}})}
+async function editBookMeta(d){const m=d.meta,L=d.lists;
+  return openDialog({title:'Book details',wide:true,submit:'Save',
+    fields:[{name:'author',label:'Author',max:120,value:m.author},{name:'genre',label:'Genre / category',max:80,value:m.genre,placeholder:'e.g., Christian living, memoir'},
+      {name:'formats',label:'Formats',type:'select',options:Object.entries(L.formats),value:m.formats},{name:'trimSize',label:'Print trim size',max:40,value:m.trimSize,placeholder:'e.g., 6 x 9 in'},
+      {name:'targetWords',label:'Word-count target (whole book)',type:'number',min:0,value:m.targetWords||'',hint:'Leave blank to use the sum of the chapter targets.'},{name:'publishDate',label:'Target publish date',type:'date',value:m.publishDate}],
+    onSubmit:async v=>{await api('book.meta',{wsId:d.workspace.id,...v});toast('Book details saved.');reloadView()}})}
+function bookCsv(d){const esc=x=>{x=x==null?'':String(x);if(/^[=+\-@\t\r]/.test(x))x="'"+x;return /[",\n]/.test(x)?'"'+x.replace(/"/g,'""')+'"':x};
+  const head=['Order','Section','Title','Status','Words','Target words','Writer','Due date','Document','Notes'];
+  const rows=d.chapters.map((c,i)=>[i+1,c.part,c.title,c.status,c.words,c.targetWords||'',c.writer,c.dueDate,c.docName,c.notes]);
+  const blob=new Blob(['\ufeff'+[head,...rows].map(r=>r.map(esc).join(',')).join('\r\n')],{type:'text/csv;charset=utf-8'});
+  const u=URL.createObjectURL(blob);const l=el('a',{href:u,download:d.workspace.name.replace(/[^\w .-]+/g,'_')+' - outline.csv'});document.body.append(l);l.click();l.remove();setTimeout(()=>URL.revokeObjectURL(u),2000)}
 
 /* ── Assignment tracker (Course / School Assignments workspaces) ── */
 function fmtTime(t){const[h,m]=t.split(':').map(Number);return new Date(2000,0,1,h,m).toLocaleTimeString(undefined,{hour:'numeric',minute:'2-digit'})}
@@ -3919,14 +4244,14 @@ function showUserMenu(e){showMenu(e.currentTarget,[{icon:'👤',label:'My accoun
 function showHelp(){const ul=(...li)=>el('ul',{style:'padding-left:18px;font-size:13.5px;line-height:1.6'},...li.map(x=>el('li',{text:x})));
   openDialog({title:'How to use FileShareNow',wide:true,submit:'',cancel:'Close',body:el('div',{},
     el('h4',{text:'Content'}),ul('My Files is your personal space. Upload with the Upload button or by dragging files onto the page; every file is encrypted at rest and fingerprinted (SHA-256).','Click a file to open its Details: preview, properties, sharing, versions, comments, workflow, assistant, and activity.','Uploading a file with the same name, or using “New version”, keeps the earlier versions; restore any of them from Versions.','Create .md, .txt, or .csv documents and edit them in the browser with “New document”.','Deleted items go to the Recycle bin and can be restored until the retention period ends.'),
-    el('h4',{text:'Business workspaces'}),ul('A workspace groups content, people, and tasks for a project, contract, opportunity, case, employee file, proposal, or course. Pick a business scenario and the folder structure is created for you.','A Course / School Assignments workspace adds an assignment tracker (📚 Assignments on the workspace banner): due dates, status, points, weights, a running grade, overdue alerts, and CSV export. Upcoming and overdue work also appears on the Dashboard.','Workspace members are managed from the workspace banner (👥 Members). Managers can delete a workspace from its banner or the ⋯ menu on the Workspaces page; it goes to the recycle bin, and restoring it brings the workspace back with its members and assignments.'),
+    el('h4',{text:'Business workspaces'}),ul('A workspace groups content, people, and tasks for a project, contract, opportunity, case, employee file, proposal, or course. Pick a business scenario and the folder structure is created for you.','A Course / School Assignments workspace adds an assignment tracker (📚 Assignments on the workspace banner): due dates, status, points, weights, a running grade, overdue alerts, and CSV export. Upcoming and overdue work also appears on the Dashboard.','An Ebook / Paper Book Project workspace adds a book plan (📖 Book plan on the banner): chapters with status and word counts (counted from the linked manuscript file), progress toward the word target and estimated page count, and a production checklist for ebook and print — editing, cover, formatting, ISBN, upload, and launch.','Workspace members are managed from the workspace banner (👥 Members). Managers can delete a workspace from its banner or the ⋯ menu on the Workspaces page; it goes to the recycle bin, and restoring it brings the workspace back with its members and assignments.'),
     el('h4',{text:'Sharing'}),ul('Share with people as Viewer, Commenter, Editor, or Manager. Folder sharing applies to everything inside.','“Get link” creates a public link for people outside the system, with optional password, expiration date, view-only mode, and download limit. Every view and download is logged.','Confidential items need a password on public links. Restricted items cannot have public links.'),
     el('h4',{text:'Workflows and signatures'}),ul('Start an approval, review, or digital-signature workflow on any document. People act in order from Tasks & Workflows.','Signing requires typing your full name and re-entering your password; the signature is bound to the document fingerprint and recorded in the audit log.'),
     el('h4',{text:'E-mail and notifications'}),ul('✉ Email sends links to selected items (never attachments) to people, notification groups, or any address; recipients sign in to open them. “Email this link” sends a public link.','On a folder or workspace, 🔔 Notifications chooses which notification groups and addresses get a summary e-mail, and for which activity (uploads, edits, deletions, comments, sharing, public-link downloads, workflows, governance changes). Activity is grouped into one e-mail.','Personal notices — items shared with you, tasks waiting for you, @mentions — are also e-mailed to the address on your profile.','Administrators set up the mail server and notification groups in Administration → Email & notifications.'),
     el('h4',{text:'Demo mode'}),ul('In demo mode, people sign in by picking their name — no password, MFA, or lockout. Administrators can add users without a password, or add one sample user per role. Use sample data only, and set real passwords before turning demo mode off.'),
     el('h4',{text:'Governance'}),ul('Classify items Public, Internal, Confidential, or Restricted. Documents containing SSNs or payment card numbers are classified Restricted automatically.','Retention dates prevent deletion before a date. Administrators and Content Managers can place legal holds that block changes and deletion.'),
     el('h4',{text:'Security'}),ul('Strong passwords plus an authenticator-app code, lockout after repeated failures, a '+settings.timeoutMin+'-minute inactivity lock, and session termination.','Role-based access enforced on the server, CSRF protection, strict Content-Security-Policy, and a tamper-evident (hash-chained) audit log.'),
-    el('p',{class:'tiny muted',style:'margin-top:10px',text:'FileShareNow v1.2 • Designed and developed by John H. Hinson III, PhD • Feature model inspired by OpenText Core Content Management; not affiliated with OpenText.'}))})}
+    el('p',{class:'tiny muted',style:'margin-top:10px',text:'FileShareNow v1.3 • Designed and developed by John H. Hinson III, PhD • Feature model inspired by OpenText Core Content Management; not affiliated with OpenText.'}))})}
 
 /* ════════════ START ════════════ */
 function applyChrome(){$('#chipAvatar').textContent=initials(ACTIVE.name);$('#chipName').textContent=ACTIVE.name;$('#chipRole').textContent=ROLES[ACTIVE.role]||ACTIVE.role;$('#navAdmin').hidden=!(can('viewAudit')||can('manageUsers'))}
