@@ -1,4 +1,4 @@
-# FileShareNow v1.4 — Prod build
+# FileShareNow v1.5 — Prod build
 
 Secure file sharing, collaboration, and content management in **one PHP file**.
 Feature model: OpenText Core Content Management / Core Share. Security core, demo mode, and e-mail & notifications: ProposalGatewayHub-FED v2.0.
@@ -16,7 +16,7 @@ After the first deploy:
 2. New installations start in **demo mode**: the password is optional and everyone signs in by picking their name. For real use, set your password (Administration → My account), then turn demo mode off in Administration → Settings; MFA enrollment then applies at next sign-in.
 3. To turn on e-mail: Administration → Email & notifications → enter the From address (and SMTP server, or leave blank for the host's mail), send a test, and add the cron job shown there (hPanel → Advanced → Cron Jobs).
 
-**Upgrading from v1.0–v1.3:** replace index.php only (pushing to `main` does this automatically). The database upgrades itself on first visit; existing data is kept. Existing installations keep their current demo-mode setting. Do not upload the `archive/` folder — it holds the previous build for rollback only.
+**Upgrading from v1.0–v1.4:** replace index.php only (pushing to `main` does this automatically). The database upgrades itself on first visit; existing data is kept. Existing installations keep their current demo-mode setting. Do not upload the `archive/` folder — it holds the previous build for rollback only.
 
 On first visit the app creates **one data folder** (locked with a deny-all `.htaccess`):
 
@@ -33,13 +33,24 @@ On first visit the app creates **one data folder** (locked with a deny-all `.hta
 ## Features (OpenText Core–style)
 
 - **Document management** — My Files, folders, grid/list views, drag-and-drop chunked uploads of files **or entire folders** (no host upload-size limit), version history with restore, ZIP download, in-browser preview (PDF, images, text) and editing (.md/.txt/.csv).
-- **Business workspaces from business scenarios** — Project, Sales Opportunity, Contract, Employee File (HR), Customer Service Case, Proposal, **Course / School Assignments**, **Ebook / Paper Book Project**, General; each seeds a folder structure, reference field, status, and members.
+- **Business workspaces from business scenarios** — Project, Sales Opportunity, Contract, Employee File (HR), Customer Service Case, Proposal, **Course / School Assignments**, **Ebook / Paper Book Project**, **Certifications & Licenses**, General; each seeds a folder structure, reference field, status, and members.
 - **Secure sharing** — share with people as Viewer / Commenter / Editor / Manager (inherited down folders, capped by account role); **public links** with password, expiration, view-only, and download limits; every view/download logged; admin view of all links.
 - **Workflows** — sequential Approval, Review, and **Digital signature** (typed name + password re-authentication, bound to the document's SHA-256 and version). Tasks inbox, notifications.
 - **Information governance** — classification (Public / Internal / Confidential / Restricted), **automatic PII classification** (SSN, Luhn-checked card numbers → Restricted), retention dates, legal holds, recycle bin with retention purge.
 - **Content assistant** — summarize, key terms, dates/amounts/e-mails, ask questions across documents, compare two documents. Runs on the server; no content is sent to any outside service. Reads Word, Excel, PowerPoint, text-based PDF, and text.
 - **Search** — names, tags, descriptions, and text inside documents; filters by type and classification.
 - Comments with @mentions, favorites, recent, dashboard with activity feed, in-app notifications, per-user storage quotas.
+
+## New in v1.5
+
+- **Certifications & Licenses workspace** (🪪) for tracking a person's or team's credentials. It seeds Certificates & Licenses (Current, Expired & Superseded), Renewal Applications, Continuing Education (Certificates of Completion, Transcripts), Exam Prep & Study Materials, Verification Letters, and Receipts & Fees folders.
+- **Credentials tracker** — open it from **🪪 Credentials** on the workspace banner:
+  - Each credential has a name, type (certification, license, registration, security clearance, training, membership), issuing body, holder, credential/license number, issue and expiration dates, reminder lead time (default 60 days), status, continuing-education credits required and earned (hours, CEUs, CPEs, PDUs, CMEs…), renewal fee, verification link, linked certificate document, and notes.
+  - **Credential numbers are encrypted at rest** (AES-256-GCM). Viewers see only the last 4 characters; CSV export is always masked.
+  - Summary cards for total, current, renewal due, expired, next expiration, and continuing-education progress with renewal fees due within a year. Expired rows are red, renewals due amber; filter by holder, type, or text.
+  - **Record renewal** sets the new expiration date (suggesting the next cycle), restarts the credit cycle, sets the status to Active, and re-arms reminders.
+  - **Automatic reminders**: the workspace owner and members get a notice when a credential enters its reminder window and again if it expires — in the app, and by e-mail when e-mail is set up. Reminders are checked by the cron job and at most hourly when someone opens the Dashboard; each stage is sent once per expiration date.
+  - Renewals due and expired credentials appear in the Dashboard's **Upcoming deadlines**; workspace cards show expiring and expired counts. Every change and reminder is audited.
 
 ## New in v1.4
 

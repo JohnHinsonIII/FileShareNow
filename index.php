@@ -1,7 +1,7 @@
 <?php
 /**
  * ═══════════════════════════════════════════════════════════════════
- *  FileShareNow — v1.4 (Prod build)
+ *  FileShareNow — v1.5 (Prod build)
  *  Secure file sharing, collaboration, and content management
  *  (feature model: OpenText Core Content Management / Core Share)
  *  SINGLE-FILE PHP 8.1+ / SQLite multi-user application
@@ -48,7 +48,7 @@ define('FSN_KEY_FILE', '');              // optional key file outside the web ro
 define('FSN_FORCE_HTTPS', true);         // SC-8 (localhost exempt for testing)
 define('FSN_TRUST_PROXY', false);        // true only behind Cloudflare / a proxy
 define('FSN_APP_NAME', 'FileShareNow');
-define('FSN_APP_VERSION', 'v1.4');
+define('FSN_APP_VERSION', 'v1.5');
 define('FSN_ISSUER', 'FileShareNow');    // label in authenticator apps
 /* ── DEMO MODE ─────────────────────────────────────────────────────
  * Initial value for NEW installations (as in ProposalGatewayHub-FED).
@@ -390,6 +390,13 @@ function dbInit(PDO $pdo): void {
         format TEXT NOT NULL DEFAULT 'Both', done INTEGER NOT NULL DEFAULT 0, done_at INTEGER NOT NULL DEFAULT 0, done_by TEXT NOT NULL DEFAULT '', due_date TEXT NOT NULL DEFAULT '',
         owner TEXT NOT NULL DEFAULT '', notes TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
     CREATE INDEX IF NOT EXISTS ix_btk_ws ON book_tasks(workspace_id, seq);
+    CREATE TABLE IF NOT EXISTS credentials (id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL, name TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'Certification',
+        issuer TEXT NOT NULL DEFAULT '', holder TEXT NOT NULL DEFAULT '', number_enc TEXT NOT NULL DEFAULT '', issued_on TEXT NOT NULL DEFAULT '', expires_on TEXT NOT NULL DEFAULT '',
+        lead_days INTEGER NOT NULL DEFAULT 60, status TEXT NOT NULL DEFAULT 'Active', ce_required REAL, ce_earned REAL, ce_unit TEXT NOT NULL DEFAULT 'Hours',
+        renewal_fee REAL, verify_url TEXT NOT NULL DEFAULT '', node_id TEXT NOT NULL DEFAULT '', notes TEXT NOT NULL DEFAULT '',
+        reminder_stage INTEGER NOT NULL DEFAULT 0, reminded_for TEXT NOT NULL DEFAULT '', created_by TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL,
+        updated_by TEXT NOT NULL DEFAULT '', updated_at INTEGER NOT NULL);
+    CREATE INDEX IF NOT EXISTS ix_cred_ws ON credentials(workspace_id, expires_on);
     CREATE TABLE IF NOT EXISTS workflows (id TEXT PRIMARY KEY, node_id TEXT NOT NULL, type TEXT NOT NULL, title TEXT NOT NULL, message TEXT NOT NULL DEFAULT '',
         status TEXT NOT NULL DEFAULT 'In progress', node_version INTEGER NOT NULL DEFAULT 1, due TEXT NOT NULL DEFAULT '',
         created_by TEXT NOT NULL, created_at INTEGER NOT NULL, completed_at INTEGER NOT NULL DEFAULT 0);
@@ -545,6 +552,10 @@ const SCENARIOS = [
                                  '05 Front & Back Matter' => [], '06 Production Files' => ['Ebook (EPUB)' => [], 'Print (PDF)' => []],
                                  '07 Publishing & Distribution' => ['ISBN & Copyright' => [], 'Metadata & Descriptions' => []],
                                  '08 Marketing & Launch' => [], '09 Contracts & Permissions' => []]],
+    'certs'    => ['label' => 'Certifications & Licenses', 'icon' => '🪪', 'ref' => 'Person / team', 'tracker' => 'credentials',
+                   'folders' => ['01 Certificates & Licenses' => ['Current' => [], 'Expired & Superseded' => []], '02 Renewal Applications' => [],
+                                 '03 Continuing Education' => ['Certificates of Completion' => [], 'Transcripts' => []], '04 Exam Prep & Study Materials' => [],
+                                 '05 Verification Letters' => [], '06 Receipts & Fees' => []]],
     'blank'    => ['label' => 'General Workspace', 'icon' => '🗂️', 'ref' => 'Reference', 'folders' => ['Documents' => []]],
 ];
 /* Assignment tracker (Course / School Assignments workspaces) */
@@ -575,6 +586,10 @@ const BOOK_SEED_TASKS = [
     ['Marketing & Launch', 'Launch plan and timeline', 'Both'], ['Marketing & Launch', 'Advance reader copies (ARCs) and reviews', 'Both'],
     ['Marketing & Launch', 'Author website / book page and social posts', 'Both'], ['Marketing & Launch', 'Launch announcement to email list', 'Both'],
 ];
+/* Credential tracker (Certifications & Licenses workspaces) */
+const CRED_KINDS = ['Certification', 'License', 'Registration', 'Security clearance', 'Training', 'Membership', 'Other'];
+const CRED_STATUSES = ['Active', 'Pending', 'In renewal', 'Lapsed', 'Retired'];
+const CRED_CE_UNITS = ['Hours', 'CEUs', 'CPEs', 'PDUs', 'CMEs', 'Credits', 'Points'];
 const DOC_TYPES = ['', 'Agreement', 'Correspondence', 'Deliverable', 'Invoice', 'Meeting Notes', 'Plan', 'Policy', 'Presentation', 'Proposal', 'Report', 'Specification', 'Template', 'Other'];
 
 function demo(): bool { return (bool)(settings()['demoMode'] ?? false); }
@@ -871,7 +886,7 @@ function purgeTree(array $n): void {
     purgeNode($n);
     $w = db()->prepare('SELECT id FROM workspaces WHERE root_id=?'); $w->execute([$n['id']]);
     foreach ($w->fetchAll(PDO::FETCH_COLUMN) as $wid) {   // workspace root purged → remove the workspace and its tracker data
-        foreach (['assignments', 'book_chapters', 'book_tasks', 'book_meta'] as $t) db()->prepare("DELETE FROM $t WHERE workspace_id=?")->execute([$wid]);
+        foreach (['assignments', 'book_chapters', 'book_tasks', 'book_meta', 'credentials'] as $t) db()->prepare("DELETE FROM $t WHERE workspace_id=?")->execute([$wid]);
         db()->prepare('DELETE FROM workspaces WHERE id=?')->execute([$wid]);
     }
 }
@@ -1814,7 +1829,8 @@ function handleContent(string $action, array $body, array $U, array $S): never {
         $wsCount = 0; foreach (db()->query('SELECT root_id FROM workspaces WHERE deleted_at=0')->fetchAll(PDO::FETCH_COLUMN) as $root) { if (nodePerm(nodeRow($root)) >= 1) $wsCount++; }
         $rec = db()->prepare('SELECT n.*, r.ts AS opened FROM recent r JOIN nodes n ON n.id=r.node_id WHERE r.user_id=? AND n.deleted_at=0 ORDER BY r.ts DESC LIMIT 8'); $rec->execute([$U['id']]);
         $notes = db()->prepare('SELECT id,text,link,ts,seen FROM notifications WHERE user_id=? ORDER BY id DESC LIMIT 6'); $notes->execute([$U['id']]);
-        $upcoming = array_merge(asgUpcoming(14, 8), bookUpcoming(14, 8));
+        try { credReminders(); } catch (Throwable $e) { error_log('[FSN] credential reminders: ' . $e->getMessage()); }
+        $upcoming = array_merge(asgUpcoming(14, 8), bookUpcoming(14, 8), credUpcoming(8));
         usort($upcoming, fn($a, $b) => strcmp($a['dueDate'] . $a['dueTime'], $b['dueDate'] . $b['dueTime'])); $upcoming = array_slice($upcoming, 0, 10);
         ok(['myFiles' => (int)$own->fetchColumn(), 'sharedWithMe' => (int)$sh->fetchColumn(), 'sharedByMe' => (int)$byMe->fetchColumn(), 'collaborators' => (int)$collab->fetchColumn(),
             'pendingTasks' => (int)$tasks->fetchColumn(), 'workspaces' => $wsCount, 'myWorkflows' => $wfs->fetchAll(PDO::FETCH_KEY_PAIR),
@@ -1880,6 +1896,67 @@ function handleContent(string $action, array $body, array $U, array $S): never {
         $m = db()->prepare('SELECT user_id FROM shares WHERE node_id=? AND user_id<>?'); $m->execute([$r['id'], $U['id']]);
         foreach ($m->fetchAll(PDO::FETCH_COLUMN) as $uid) notifyUser($uid, "{$U['name']} deleted the workspace “{$w['name']}”");
         audit('WORKSPACE_DELETED', $w['name'] . ' → recycle bin', 'success', null, $r['id']); ok(['recycleDays' => (int)$S['recycleDays']]);
+    }
+
+    /* ── Credential tracker (Certifications & Licenses workspaces) ── */
+    case 'cred.list': {
+        [$w, $root] = credWorkspace($body, 1); $edit = nodePerm($root) >= 3;
+        $s = db()->prepare("SELECT * FROM credentials WHERE workspace_id=? ORDER BY CASE WHEN expires_on='' THEN 1 ELSE 0 END, expires_on, name COLLATE NOCASE"); $s->execute([$w['id']]);
+        $rows = $s->fetchAll();
+        $d = db()->prepare("SELECT id,name FROM nodes WHERE workspace_id=? AND type='file' AND deleted_at=0 ORDER BY name COLLATE NOCASE LIMIT 2000"); $d->execute([$w['id']]);
+        ok(['workspace' => wsOut($w), 'canEdit' => $edit, 'items' => array_map(fn($c) => credOut($c, $edit), $rows), 'summary' => credSummary($rows),
+            'kinds' => CRED_KINDS, 'statuses' => CRED_STATUSES, 'ceUnits' => CRED_CE_UNITS, 'docs' => $d->fetchAll(), 'emailOn' => mailReady()]);
+    }
+    case 'cred.save': {
+        [$w, $root] = credWorkspace($body, 3);
+        $name = trim(cleanStr($body['name'] ?? '', 200)); if ($name === '') fail('Enter the credential name.');
+        $kind = in_array($body['kind'] ?? '', CRED_KINDS, true) ? $body['kind'] : 'Certification';
+        $status = in_array($body['status'] ?? '', CRED_STATUSES, true) ? $body['status'] : 'Active';
+        $unit = in_array($body['ceUnit'] ?? '', CRED_CE_UNITS, true) ? $body['ceUnit'] : 'Hours';
+        $issued = bookDate($body['issuedOn'] ?? '', 'issue date'); $exp = bookDate($body['expiresOn'] ?? '', 'expiration date');
+        if ($issued !== '' && $exp !== '' && $exp < $issued) fail('The expiration date is before the issue date.');
+        $lead = bookInt($body['leadDays'] ?? 60, 'Reminder lead time', 730); if (($body['leadDays'] ?? '') === '') $lead = 60;
+        $ceReq = asgNum($body['ceRequired'] ?? null, 'Required credits', 100000); $ceEarn = asgNum($body['ceEarned'] ?? null, 'Earned credits', 100000);
+        $fee = asgNum($body['renewalFee'] ?? null, 'Renewal fee', 1000000);
+        $url = trim(cleanStr($body['verifyUrl'] ?? '', 500)); if ($url !== '' && !preg_match('#^https?://[^\s<>"]+$#i', $url)) fail('The verification link must start with http:// or https://');
+        $doc = bookDoc($w, $body['docId'] ?? '');
+        $issuer = trim(cleanStr($body['issuer'] ?? '', 160)); $holder = trim(cleanStr($body['holder'] ?? '', 120)); $notes = trim(cleanStr($body['notes'] ?? '', 4000, true));
+        $now = time(); $id = cleanStr($body['id'] ?? '', 40);
+        $old = null; if ($id !== '') { $q = db()->prepare('SELECT * FROM credentials WHERE id=? AND workspace_id=?'); $q->execute([$id, $w['id']]); $old = $q->fetch(); if (!$old) fail('Credential not found.', 404); }
+        // Number: '' clears it; the masked value sent back unchanged keeps the stored one
+        $numIn = trim(cleanStr($body['number'] ?? '', 120));
+        $numEnc = ($old && ($numIn === credMask(credNumber($old)) || !array_key_exists('number', $body))) ? $old['number_enc'] : ($numIn === '' ? '' : encryptStr($numIn));
+        $resetRemind = !$old || $old['expires_on'] !== $exp || (int)$old['lead_days'] !== $lead;
+        if ($old) {
+            db()->prepare('UPDATE credentials SET name=?,kind=?,issuer=?,holder=?,number_enc=?,issued_on=?,expires_on=?,lead_days=?,status=?,ce_required=?,ce_earned=?,ce_unit=?,renewal_fee=?,verify_url=?,node_id=?,notes=?,reminder_stage=?,reminded_for=?,updated_by=?,updated_at=? WHERE id=?')
+                ->execute([$name, $kind, $issuer, $holder, $numEnc, $issued, $exp, $lead, $status, $ceReq, $ceEarn, $unit, $fee, $url, $doc, $notes, $resetRemind ? 0 : (int)$old['reminder_stage'], $resetRemind ? '' : $old['reminded_for'], $U['id'], $now, $id]);
+            audit('CREDENTIAL_UPDATED', "$name" . ($holder ? " ($holder)" : '') . " — {$w['name']}" . ($old['expires_on'] !== $exp ? " (expires {$old['expires_on']} → " . ($exp ?: 'never') . ')' : ''), 'success', null, $root['id']);
+        } else {
+            $c = db()->prepare('SELECT COUNT(*) FROM credentials WHERE workspace_id=?'); $c->execute([$w['id']]); if ((int)$c->fetchColumn() >= 2000) fail('This workspace has reached the limit of 2,000 credentials.');
+            $id = newId('cr');
+            db()->prepare('INSERT INTO credentials(id,workspace_id,name,kind,issuer,holder,number_enc,issued_on,expires_on,lead_days,status,ce_required,ce_earned,ce_unit,renewal_fee,verify_url,node_id,notes,created_by,created_at,updated_by,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)')
+                ->execute([$id, $w['id'], $name, $kind, $issuer, $holder, $numEnc, $issued, $exp, $lead, $status, $ceReq, $ceEarn, $unit, $fee, $url, $doc, $notes, $U['id'], $now, $U['id'], $now]);
+            audit('CREDENTIAL_ADDED', "$name" . ($holder ? " ($holder)" : '') . " — {$w['name']}" . ($exp ? " (expires $exp)" : ''), 'success', null, $root['id']);
+        }
+        ok(['id' => $id]);
+    }
+    case 'cred.renew': {   // record a renewal: new expiration (and optionally issue) date, reset credits and reminders
+        [$w, $root] = credWorkspace($body, 3);
+        $q = db()->prepare('SELECT * FROM credentials WHERE id=? AND workspace_id=?'); $q->execute([cleanStr($body['id'] ?? '', 40), $w['id']]); $c = $q->fetch(); if (!$c) fail('Credential not found.', 404);
+        $exp = bookDate($body['expiresOn'] ?? '', 'new expiration date'); if ($exp === '') fail('Enter the new expiration date.');
+        if ($c['expires_on'] !== '' && $exp <= $c['expires_on']) fail('The new expiration date must be after the current one (' . $c['expires_on'] . ').');
+        $issued = bookDate($body['issuedOn'] ?? '', 'renewal date') ?: asgToday();
+        $keepCe = !empty($body['keepCredits']);
+        db()->prepare('UPDATE credentials SET issued_on=?, expires_on=?, status=?, ce_earned=?, reminder_stage=0, reminded_for=?, updated_by=?, updated_at=? WHERE id=?')
+            ->execute([$issued, $exp, 'Active', $keepCe ? $c['ce_earned'] : ($c['ce_required'] !== null ? 0 : null), '', $U['id'], time(), $c['id']]);
+        audit('CREDENTIAL_RENEWED', "{$c['name']}" . ($c['holder'] ? " ({$c['holder']})" : '') . " — {$w['name']} (expires " . ($c['expires_on'] ?: '—') . " → $exp)", 'success', null, $root['id']);
+        ok();
+    }
+    case 'cred.delete': {
+        [$w, $root] = credWorkspace($body, 3);
+        $q = db()->prepare('SELECT * FROM credentials WHERE id=? AND workspace_id=?'); $q->execute([cleanStr($body['id'] ?? '', 40), $w['id']]); $c = $q->fetch(); if (!$c) fail('Credential not found.', 404);
+        db()->prepare('DELETE FROM credentials WHERE id=?')->execute([$c['id']]);
+        audit('CREDENTIAL_DELETED', "{$c['name']}" . ($c['holder'] ? " ({$c['holder']})" : '') . " — {$w['name']}", 'success', null, $root['id']); ok();
     }
 
     /* ── Book project tracker (Ebook / Paper Book Project workspaces) ── */
@@ -2157,7 +2234,104 @@ function wsOut(array $w): array {
         'icon' => SCENARIOS[$w['scenario']]['icon'] ?? '🗂️', 'refLabel' => SCENARIOS[$w['scenario']]['ref'] ?? 'Reference', 'reference' => $w['reference'],
         'description' => $w['description'], 'status' => $w['status'], 'rootId' => $w['root_id'], 'owner' => userName($w['owner_id']), 'members' => (int)$m->fetchColumn() + 1,
         'files' => (int)$f->fetchColumn(), 'perm' => $r ? nodePerm($r) : 0, 'classification' => $r['classification'] ?? '', 'createdAt' => iso((int)$w['created_at']), 'updatedAt' => iso((int)$w['updated_at'])]
-        + match ($t = SCENARIOS[$w['scenario']]['tracker'] ?? '') { 'assignments' => ['tracker' => $t, 'assignments' => asgCounts($w['id'])], 'book' => ['tracker' => $t, 'book' => bookSummary($w['id'])], default => ['tracker' => ''] };
+        + match ($t = SCENARIOS[$w['scenario']]['tracker'] ?? '') { 'assignments' => ['tracker' => $t, 'assignments' => asgCounts($w['id'])], 'book' => ['tracker' => $t, 'book' => bookSummary($w['id'])],
+            'credentials' => ['tracker' => $t, 'creds' => credCounts($w['id'])], default => ['tracker' => ''] };
+}
+/* ── Credential tracker helpers ── */
+function credWorkspace(array $body, int $need): array {
+    $w = workspaceRow(cleanStr($body['wsId'] ?? '', 40));
+    if (!$w || $w['deleted_at']) fail('Workspace not found.', 404);
+    if ((SCENARIOS[$w['scenario']]['tracker'] ?? '') !== 'credentials') fail('This workspace does not track certifications and licenses.');
+    return [$w, loadNode($w['root_id'], $need, 'Workspace')];
+}
+function credNumber(array $c): string { if ($c['number_enc'] === '') return ''; try { return decryptStr($c['number_enc']); } catch (Throwable) { return ''; } }
+function credMask(string $n): string { if ($n === '') return ''; $l = mb_strlen($n); return $l <= 4 ? str_repeat('•', $l) : '••••' . mb_substr($n, -4); }
+function credDays(string $date, string $today): ?int { if ($date === '') return null; return (int)round((strtotime($date . ' 00:00:00 UTC') - strtotime($today . ' 00:00:00 UTC')) / 86400); }
+/** Expiration state: Retired / Pending / No expiration / Expired / Expiring (inside the reminder window) / Current. */
+function credState(array $c, ?string $today = null): string {
+    if ($c['status'] === 'Retired') return 'Retired';
+    if ($c['expires_on'] === '') return $c['status'] === 'Pending' ? 'Pending' : 'No expiration';
+    $d = credDays($c['expires_on'], $today ?? asgToday());
+    if ($d < 0) return 'Expired';
+    if ($d <= (int)$c['lead_days']) return 'Expiring';
+    return $c['status'] === 'Pending' ? 'Pending' : 'Current';
+}
+function credOut(array $c, bool $full): array {
+    $doc = $c['node_id'] !== '' ? nodeRow($c['node_id']) : null; $num = credNumber($c);
+    $req = $c['ce_required'] === null ? null : (float)$c['ce_required']; $earn = $c['ce_earned'] === null ? null : (float)$c['ce_earned'];
+    return ['id' => $c['id'], 'name' => $c['name'], 'kind' => $c['kind'], 'issuer' => $c['issuer'], 'holder' => $c['holder'],
+        'numberMasked' => credMask($num), 'number' => $full ? $num : credMask($num), 'issuedOn' => $c['issued_on'], 'expiresOn' => $c['expires_on'],
+        'leadDays' => (int)$c['lead_days'], 'status' => $c['status'], 'state' => credState($c), 'daysLeft' => credDays($c['expires_on'], asgToday()),
+        'ceRequired' => $req, 'ceEarned' => $earn, 'ceUnit' => $c['ce_unit'], 'cePct' => $req ? min(100, round(($earn ?? 0) / $req * 100)) : null,
+        'renewalFee' => $c['renewal_fee'] === null ? null : (float)$c['renewal_fee'], 'verifyUrl' => $c['verify_url'],
+        'docId' => $doc ? $doc['id'] : '', 'docName' => $doc ? $doc['name'] : '', 'notes' => $c['notes'],
+        'updatedAt' => iso((int)$c['updated_at']), 'updatedBy' => userName($c['updated_by'])];
+}
+function credSummary(array $rows): array {
+    $o = ['total' => count($rows), 'current' => 0, 'expiring' => 0, 'expired' => 0, 'noExpiry' => 0, 'pending' => 0, 'retired' => 0, 'next' => null, 'ceRequired' => 0.0, 'ceEarned' => 0.0, 'fees' => 0.0];
+    $map = ['Current' => 'current', 'Expiring' => 'expiring', 'Expired' => 'expired', 'No expiration' => 'noExpiry', 'Pending' => 'pending', 'Retired' => 'retired'];
+    $year = date('Y-m-d', strtotime(asgToday() . ' +365 days'));
+    foreach ($rows as $c) {
+        $st = credState($c); $o[$map[$st]]++;
+        if (in_array($st, ['Current', 'Expiring', 'Pending'], true) && $c['expires_on'] !== '' && (!$o['next'] || $c['expires_on'] < $o['next']['date'])) $o['next'] = ['name' => $c['name'], 'holder' => $c['holder'], 'date' => $c['expires_on']];
+        if ($st !== 'Retired' && $c['ce_required'] !== null && (float)$c['ce_required'] > 0) { $o['ceRequired'] += (float)$c['ce_required']; $o['ceEarned'] += min((float)$c['ce_earned'], (float)$c['ce_required']); }
+        if ($st !== 'Retired' && $c['renewal_fee'] !== null && $c['expires_on'] !== '' && $c['expires_on'] <= $year) $o['fees'] += (float)$c['renewal_fee'];
+    }
+    return $o;
+}
+function credCounts(string $wsId): array {
+    $s = db()->prepare('SELECT * FROM credentials WHERE workspace_id=?'); $s->execute([$wsId]); $m = credSummary($s->fetchAll());
+    return ['total' => $m['total'], 'current' => $m['current'], 'expiring' => $m['expiring'], 'expired' => $m['expired'], 'next' => $m['next']];
+}
+function credWorkspaces(): array {
+    $types = array_keys(array_filter(SCENARIOS, fn($s) => ($s['tracker'] ?? '') === 'credentials')); if (!$types) return [];
+    $ws = db()->prepare('SELECT * FROM workspaces WHERE deleted_at=0 AND scenario IN (' . implode(',', array_fill(0, count($types), '?')) . ')'); $ws->execute($types);
+    return $ws->fetchAll();
+}
+/** Credentials inside their reminder window or expired, across every credential workspace the user can see. */
+function credUpcoming(int $limit): array {
+    $out = []; $q = db()->prepare("SELECT * FROM credentials WHERE workspace_id=? AND status<>'Retired' AND expires_on<>''");
+    foreach (credWorkspaces() as $w) {
+        if (nodePerm(nodeRow($w['root_id'])) < 1) continue;
+        $q->execute([$w['id']]);
+        foreach ($q->fetchAll() as $c) { $st = credState($c); if (!in_array($st, ['Expiring', 'Expired'], true)) continue;
+            $out[] = ['title' => 'Renew: ' . $c['name'] . ($c['holder'] ? ' — ' . $c['holder'] : ''), 'dueDate' => $c['expires_on'], 'dueTime' => '', 'status' => 'Not started', 'kind' => $c['kind'],
+                'wsId' => $w['id'], 'wsName' => $w['name'], 'course' => $w['name'], 'icon' => SCENARIOS[$w['scenario']]['icon'], 'route' => 'credentials/' . $w['id']]; }
+    }
+    usort($out, fn($a, $b) => strcmp($a['dueDate'], $b['dueDate']));
+    return array_slice($out, 0, $limit);
+}
+/**
+ * Reminder sweep (cron, or at most hourly from the dashboard): notifies the workspace owner and members once when a
+ * credential enters its reminder window and once when it expires. In-app notice + e-mail when e-mail is set up.
+ */
+function credReminders(bool $force = false): int {
+    $d = db(); $now = time();
+    $last = (int)($d->query("SELECT value FROM settings WHERE key='__credReminders'")->fetchColumn() ?: 0);
+    if (!$force && $now - $last < 3600) return 0;
+    $d->prepare("INSERT OR REPLACE INTO settings(key,value) VALUES('__credReminders',?)")->execute([(string)$now]);
+    $today = gmdate('Y-m-d'); $sent = 0; $save = $GLOBALS['ME'] ?? null; $GLOBALS['ME'] = null;   // notify everyone, including the person viewing
+    try {
+        $q = $d->prepare("SELECT * FROM credentials WHERE workspace_id=? AND status<>'Retired' AND expires_on<>''");
+        $mark = $d->prepare('UPDATE credentials SET reminder_stage=?, reminded_for=? WHERE id=?');
+        $mem = $d->prepare('SELECT user_id FROM shares WHERE node_id=?');
+        foreach (credWorkspaces() as $w) {
+            $q->execute([$w['id']]); $rows = $q->fetchAll(); if (!$rows) continue;
+            $mem->execute([$w['root_id']]); $users = array_unique(array_merge([$w['owner_id']], $mem->fetchAll(PDO::FETCH_COLUMN)));
+            foreach ($rows as $c) {
+                $st = credState($c, $today); $stage = $st === 'Expired' ? 2 : ($st === 'Expiring' ? 1 : 0);
+                if (!$stage || ($c['reminded_for'] === $c['expires_on'] && (int)$c['reminder_stage'] >= $stage)) continue;
+                $days = credDays($c['expires_on'], $today); $who = $c['holder'] ? " ({$c['holder']})" : '';
+                $text = $stage === 2 ? "🪪 EXPIRED: {$c['name']}$who expired on {$c['expires_on']} — {$w['name']}"
+                                     : "🪪 Renewal due: {$c['name']}$who expires on {$c['expires_on']} (" . ($days === 0 ? 'today' : "in $days day" . ($days === 1 ? '' : 's')) . ") — {$w['name']}";
+                foreach ($users as $uid) { $u = fetchUser($uid); if ($u && !$u['disabled']) notifyUser($uid, $text, 'node:' . $w['root_id']); }
+                $mark->execute([$stage, $c['expires_on'], $c['id']]); $sent++;
+                audit($stage === 2 ? 'CREDENTIAL_EXPIRED' : 'CREDENTIAL_REMINDER', "{$c['name']}$who — {$w['name']} (expires {$c['expires_on']})", 'success', ['id' => '', 'username' => 'system', 'role' => ''], $w['root_id']);
+            }
+        }
+    } finally { $GLOBALS['ME'] = $save; }
+    if ($sent && !empty($GLOBALS['FSN_NOTIFY_PENDING'])) scheduleDispatch();
+    return $sent;
 }
 /* ── Book project tracker helpers ── */
 function bookWorkspace(array $body, int $need): array {
@@ -2560,6 +2734,7 @@ function handleCron(): never {
     header('Content-Type: text/plain; charset=utf-8');
     if ($real === '' || !hash_equals($real, (string)($_GET['cron'] ?? '')) || !rateLimit('cron_' . clientIp(), 30, 60)) { http_response_code(403); echo 'forbidden'; exit; }
     try { contentGc(); } catch (Throwable) {}
+    try { credReminders(true); } catch (Throwable $e) { error_log('[FSN] credential reminders: ' . $e->getMessage()); }
     echo 'ok ' . notifyDispatch(true); exit;
 }
 
@@ -3132,6 +3307,7 @@ code.secret{display:inline-block;font:600 14px/1.4 ui-monospace,Consolas,monospa
 .due-rel{font-size:11.5px;font-weight:700;color:var(--muted)}.due-rel.warn{color:#8a5000}.due-rel.bad{color:var(--danger)}
 .asg-table tr.late td{background:#fff6f5}.asg-table tr.late:hover td{background:#fdeceb}.asg-table select.asg-status{width:auto;padding:3px 6px;font-size:12.5px}
 .stat-card.on{box-shadow:0 0 0 2px var(--primary) inset}
+.cred-table tr.late td{background:#fff6f5}.cred-table tr.soon td{background:#fffaf0}.mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;letter-spacing:.5px}
 .book-meta{display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin:-4px 0 14px}.book-meta .chip{font-size:11.5px;padding:3px 9px}.chip.late{background:#fdecea;color:var(--danger)}
 .pipeline{display:flex;gap:6px;flex-wrap:wrap;margin:-8px 0 18px}.pipe{flex:1;min-width:92px;border:1px solid var(--line);border-radius:8px;padding:6px 10px;background:#fff;display:flex;gap:7px;align-items:baseline}
 .pipe b{font-size:17px}.pipe span{font-size:12px;color:var(--muted)}.pipe.warn b{color:#8a5000}.pipe.ok b{color:var(--success)}
@@ -3262,7 +3438,7 @@ footer.app{text-align:center;color:var(--muted);font-size:11.5px;padding:16px}
       </aside>
       <main class="main-content" id="view" tabindex="-1" aria-live="polite"></main>
     </div>
-    <footer class="app">FileShareNow v1.4 • Secure multi-user content workspace (PHP / SQLite, AES-256-GCM encrypted at rest) • Developed by John H. Hinson III, PhD</footer>
+    <footer class="app">FileShareNow v1.5 • Secure multi-user content workspace (PHP / SQLite, AES-256-GCM encrypted at rest) • Developed by John H. Hinson III, PhD</footer>
   </div>
 </div>
 
@@ -3285,7 +3461,7 @@ var qrcode=function(){var t=function(t,r){var e=t,n=g[r],o=null,i=0,a=null,u=[],
 
 --FSN-ASSET:app.js--
 /* ═══════════════════════════════════════════════════
-   FileShareNow v1.4 — client
+   FileShareNow v1.5 — client
    Security layer carried over from ProposalGatewayHub-FED.
    All rendering uses DOM APIs (textContent), never HTML strings from data.
    ═══════════════════════════════════════════════════ */
@@ -3457,9 +3633,9 @@ function parseHash(){const h=location.hash.replace(/^#\/?/,'');const [v,...rest]
 function go(h){if(location.hash==='#/'+h)navigate();else location.hash='#/'+h}
 async function navigate(){
   if(!ACTIVE)return;closeMenu();route=parseHash();sel.clear();filterText='';
-  $$('.nav-item[data-view]').forEach(a=>a.classList.toggle('active',a.dataset.view===route.view||(route.view==='folder'&&a.dataset.view==='files')||((route.view==='assignments'||route.view==='book')&&a.dataset.view==='workspaces')));
+  $$('.nav-item[data-view]').forEach(a=>a.classList.toggle('active',a.dataset.view===route.view||(route.view==='folder'&&a.dataset.view==='files')||(['assignments','book','credentials'].includes(route.view)&&a.dataset.view==='workspaces')));
   const v=$('#view');v.textContent='';
-  const R={item:async v=>{v.append(el('p',{class:'muted',text:'Opening…'}));await openNode(route.arg)},dashboard:viewDashboard,files:viewFiles,folder:viewFiles,workspaces:viewWorkspaces,assignments:viewAssignments,book:viewBook,shared:viewShared,favorites:viewFavorites,recent:viewRecent,tasks:viewTasks,recycle:viewRecycle,search:viewSearch,admin:viewAdmin};
+  const R={item:async v=>{v.append(el('p',{class:'muted',text:'Opening…'}));await openNode(route.arg)},dashboard:viewDashboard,files:viewFiles,folder:viewFiles,workspaces:viewWorkspaces,assignments:viewAssignments,book:viewBook,credentials:viewCredentials,shared:viewShared,favorites:viewFavorites,recent:viewRecent,tasks:viewTasks,recycle:viewRecycle,search:viewSearch,admin:viewAdmin};
   const fn=R[route.view]||viewDashboard;reloadView=async()=>{const y=scrollY;v.textContent='';try{await fn(v)}catch(e){oops(e)}scrollTo(0,y)};
   try{await fn(v)}catch(e){if(e.status!==401&&e.status!==423){v.append(el('div',{class:'empty'},el('div',{class:'big',text:'⚠️'}),el('b',{text:'This page could not be loaded'}),el('p',{text:e.message})),el('div',{class:'row',style:'justify-content:center'},el('a',{class:'btn',href:'#/files',text:'Go to My Files'})))}}
   ping();
@@ -3468,7 +3644,7 @@ function pageHead(v,title,sub,actions){const h=el('div',{class:'action-bar'},el(
 function updateQuota(d){if(d.quotaBytes==null)return;{const pct=d.quotaBytes?Math.min(100,d.usedBytes/d.quotaBytes*100):0;const b=$('#quotaBar');b.firstChild.style.width=pct.toFixed(1)+'%';b.className='bar'+(pct>90?' bad':pct>75?' warn':'');$('#quotaText').textContent=`${fmtSize(d.usedBytes)} of ${fmtSize(d.quotaBytes)} used`}}
 
 /* ════════════ DASHBOARD ════════════ */
-const EVENT_TEXT={BOOK_CHAPTER_ADDED:['📖','added the chapter'],BOOK_CHAPTER_UPDATED:['📖','updated the chapter'],BOOK_CHAPTER_DELETED:['🗑️','deleted the chapter'],BOOK_TASK_ADDED:['☑️','added the book task'],BOOK_TASK_UPDATED:['☑️','updated the book task'],BOOK_TASK_DONE:['✅','completed the book task'],BOOK_TASK_REOPENED:['↩️','reopened the book task'],BOOK_TASK_DELETED:['🗑️','deleted the book task'],BOOK_DETAILS_UPDATED:['📖','updated the book details for'],ASSIGNMENT_ADDED:['📚','added the assignment'],ASSIGNMENT_UPDATED:['📚','updated the assignment'],ASSIGNMENT_DELETED:['🗑️','deleted the assignment'],FILE_UPLOADED:['⬆️','uploaded'],FILE_NEW_VERSION:['🔄','uploaded a new version of'],FILE_EDITED:['✏️','edited'],FILE_CREATED:['🆕','created'],FILE_DOWNLOADED:['⬇️','downloaded'],FILE_VIEWED:['👁️','viewed'],
+const EVENT_TEXT={CREDENTIAL_ADDED:['🪪','added the credential'],CREDENTIAL_UPDATED:['🪪','updated the credential'],CREDENTIAL_RENEWED:['✅','renewed the credential'],CREDENTIAL_DELETED:['🗑️','deleted the credential'],CREDENTIAL_REMINDER:['⏰','sent a renewal reminder for'],CREDENTIAL_EXPIRED:['⚠️','flagged as expired:'],BOOK_CHAPTER_ADDED:['📖','added the chapter'],BOOK_CHAPTER_UPDATED:['📖','updated the chapter'],BOOK_CHAPTER_DELETED:['🗑️','deleted the chapter'],BOOK_TASK_ADDED:['☑️','added the book task'],BOOK_TASK_UPDATED:['☑️','updated the book task'],BOOK_TASK_DONE:['✅','completed the book task'],BOOK_TASK_REOPENED:['↩️','reopened the book task'],BOOK_TASK_DELETED:['🗑️','deleted the book task'],BOOK_DETAILS_UPDATED:['📖','updated the book details for'],ASSIGNMENT_ADDED:['📚','added the assignment'],ASSIGNMENT_UPDATED:['📚','updated the assignment'],ASSIGNMENT_DELETED:['🗑️','deleted the assignment'],FILE_UPLOADED:['⬆️','uploaded'],FILE_NEW_VERSION:['🔄','uploaded a new version of'],FILE_EDITED:['✏️','edited'],FILE_CREATED:['🆕','created'],FILE_DOWNLOADED:['⬇️','downloaded'],FILE_VIEWED:['👁️','viewed'],
   ITEM_RENAMED:['✏️','renamed'],ITEM_MOVED:['📦','moved'],ITEM_COPIED:['📑','copied'],ITEM_DELETED:['🗑️','deleted'],ITEM_RESTORED:['♻️','restored'],FOLDER_CREATED:['📁','created folder'],
   SHARE_GRANTED:['🤝','shared'],SHARE_REMOVED:['🚫','removed sharing on'],LINK_CREATED:['🔗','created a public link for'],LINK_REVOKED:['⛔','turned off a link for'],LINK_DOWNLOADED:['🌐','(external) downloaded'],LINK_OPENED:['🌐','(external) opened'],
   COMMENT_ADDED:['💬','commented on'],WORKFLOW_STARTED:['🔁','started a workflow on'],WORKFLOW_COMPLETED:['✅','completed a workflow on'],DOCUMENT_SIGNED:['✍️','signed'],TASK_APPROVED:['✅','approved'],TASK_REJECTED:['❌','rejected'],TASK_REVIEWED:['📋','reviewed'],
@@ -3488,7 +3664,7 @@ async function viewDashboard(v){
   const rec=el('div',{class:'panel'},el('h3',{},'Recently opened',el('a',{href:'#/recent',class:'tiny',text:'See all'})));
   if(!d.recent.length)rec.append(el('p',{class:'muted small',text:'Nothing opened yet.'}));
   d.recent.forEach(it=>rec.append(el('div',{class:'activity-item',style:'cursor:pointer',onclick:()=>openNode(it.id,it.type)},el('div',{class:'activity-icon',text:fileIcon(it)}),el('div',{style:'min-width:0'},el('div',{class:'activity-text',style:'font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap',text:it.name}),el('div',{class:'activity-time',text:fmtRel(it.openedAt)})))));
-  if(d.assignments&&d.assignments.length){const ap=el('div',{class:'panel'},el('h3',{},'Upcoming deadlines',el('span',{class:'tiny muted',text:'Next 14 days and overdue'})));
+  if(d.assignments&&d.assignments.length){const ap=el('div',{class:'panel'},el('h3',{},'Upcoming deadlines',el('span',{class:'tiny muted',text:'Due soon and overdue'})));
     d.assignments.forEach(a=>{const di=dueInfo(a);ap.append(el('div',{class:'activity-item',style:'cursor:pointer',onclick:()=>go(a.route||'assignments/'+a.wsId)},el('div',{class:'activity-icon',text:a.icon||'🎓'}),
       el('div',{style:'min-width:0;flex:1'},el('div',{class:'activity-text',style:'font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap',text:a.title}),
         el('div',{class:'activity-time'},(a.course||a.wsName)+' · '+di.text+' ',el('span',{class:'due-rel '+di.cls,text:di.rel})))))});
@@ -3533,6 +3709,7 @@ async function viewFiles(v){
 function wsBanner(w){const b=el('div',{class:'ws-banner'},el('div',{class:'wi',text:w.icon}),el('div',{class:'wb'},el('b',{text:w.name}),el('div',{class:'tiny muted',text:w.scenarioLabel+' workspace'+(w.description?' — '+w.description:'')}),
   el('dl',{},el('div',{},el('dt',{text:w.refLabel+':'}),el('dd',{text:w.reference||'—'})),el('div',{},el('dt',{text:'Status:'}),el('dd',{text:w.status})),el('div',{},el('dt',{text:'Owner:'}),el('dd',{text:w.owner})),el('div',{},el('dt',{text:'Members:'}),el('dd',{text:String(w.members)})),el('div',{},el('dt',{text:'Documents:'}),el('dd',{text:String(w.files)})))));
   const acts=[];
+  if(w.tracker==='credentials'){const c=w.creds||{};acts.push(el('button',{class:'btn btn-sm btn-primary',onclick:()=>go('credentials/'+w.id)},`🪪 Credentials (${c.total||0}`+(c.expiring?` · ${c.expiring} expiring`:'')+(c.expired?` · ${c.expired} expired`:'')+')'))}
   if(w.tracker==='book'){const b=w.book||{};acts.push(el('button',{class:'btn btn-sm btn-primary',onclick:()=>go('book/'+w.id)},`📖 Book plan (${(b.words||0).toLocaleString()} words · ${b.tasksDone||0}/${b.tasks||0} tasks)`))}
   if(w.tracker==='assignments'){const c=w.assignments||{};acts.push(el('button',{class:'btn btn-sm btn-primary',onclick:()=>go('assignments/'+w.id)},'📚 Assignments'+(c.open?` (${c.open} open${c.overdue?', '+c.overdue+' overdue':''})`:'')))}
   if(w.perm>=4)acts.push(el('button',{class:'btn btn-sm',onclick:()=>openDetails(w.rootId,'share')},'👥 Members'),el('button',{class:'btn btn-sm',onclick:()=>editWorkspace(w)},'Edit'),el('button',{class:'btn btn-sm btn-danger-ghost',onclick:()=>deleteWorkspace(w)},'🗑 Delete'));
@@ -3863,12 +4040,13 @@ async function viewSearch(v){const q=route.q.get('q')||'',content=route.q.get('c
 /* ── Workspaces (business workspaces from business scenarios) ── */
 async function viewWorkspaces(v){const d=await api('ws.list');
   pageHead(v,'Business workspaces','Governed workspaces that group the content, people, and tasks for a project, case, contract, or customer.',[can('createWorkspace')?el('button',{class:'btn btn-primary',onclick:newWorkspace},'+ New workspace'):null]);
-  if(!d.items.length){v.append(el('div',{class:'empty'},el('div',{class:'big',text:'🗂️'}),el('b',{text:'No workspaces yet'}),el('p',{text:can('createWorkspace')?'Create one from a business scenario: Project, Sales Opportunity, Contract, Employee File, Customer Case, Proposal, Course / School Assignments, or Ebook / Paper Book Project.':'You will see workspaces here when someone adds you to one.'})));return}
+  if(!d.items.length){v.append(el('div',{class:'empty'},el('div',{class:'big',text:'🗂️'}),el('b',{text:'No workspaces yet'}),el('p',{text:can('createWorkspace')?'Create one from a business scenario: Project, Sales Opportunity, Contract, Employee File, Customer Case, Proposal, Course / School Assignments, Ebook / Paper Book Project, or Certifications & Licenses.':'You will see workspaces here when someone adds you to one.'})));return}
   const q=el('input',{class:'inp',placeholder:'Filter workspaces','aria-label':'Filter workspaces',style:'max-width:320px;margin-bottom:12px'});v.append(q);
   const g=el('div',{class:'ws-grid'});v.append(g);
   const draw=()=>{g.textContent='';d.items.filter(w=>!q.value||[w.name,w.reference,w.scenarioLabel,w.status].join(' ').toLowerCase().includes(q.value.toLowerCase())).forEach(w=>g.append(wsCardWrap(w,el('button',{type:'button',class:'ws-card',onclick:()=>go('folder/'+w.rootId)},el('div',{class:'wi',text:w.icon}),el('h4',{text:w.name}),
     el('div',{class:'tiny muted',text:w.scenarioLabel}),el('dl',{},el('dt',{text:w.refLabel}),el('dd',{text:w.reference||'—'}),el('dt',{text:'Status'}),el('dd',{text:w.status}),el('dt',{text:'Owner'}),el('dd',{text:w.owner}),el('dt',{text:'Members'}),el('dd',{text:String(w.members)}),el('dt',{text:'Documents'}),el('dd',{text:String(w.files)}),
     w.tracker==='assignments'?el('dt',{text:'Assignments'}):null,w.tracker==='assignments'?el('dd',{text:`${w.assignments.open} open`+(w.assignments.overdue?` · ${w.assignments.overdue} overdue`:'')+(w.assignments.grade!=null?` · ${w.assignments.grade}%`:''),style:w.assignments.overdue?'color:var(--danger);font-weight:700':null}):null,
+    w.tracker==='credentials'?el('dt',{text:'Credentials'}):null,w.tracker==='credentials'?el('dd',{text:`${w.creds.total} tracked`+(w.creds.expiring?` · ${w.creds.expiring} expiring`:'')+(w.creds.expired?` · ${w.creds.expired} expired`:'')+(!w.creds.expiring&&!w.creds.expired&&w.creds.next?` · next ${w.creds.next.date}`:''),style:w.creds.expired?'color:var(--danger);font-weight:700':w.creds.expiring?'color:#8a5000;font-weight:700':null}):null,
     w.tracker==='book'?el('dt',{text:'Progress'}):null,w.tracker==='book'?el('dd',{text:`${w.book.words.toLocaleString()} words`+(w.book.wordPct!=null?` (${w.book.wordPct}%)`:'')+` · ${w.book.tasksDone}/${w.book.tasks} tasks`,style:w.book.overdue?'color:var(--danger);font-weight:700':null}):null)))))};
   q.oninput=draw;draw()}
 async function newWorkspace(){if(!can('createWorkspace'))return;let dir;try{dir=await api('directory.users')}catch(e){return oops(e)}
@@ -3884,11 +4062,11 @@ async function newWorkspace(){if(!can('createWorkspace'))return;let dir;try{dir=
   await pr}
 function wsCardWrap(w,card){if(w.perm<4&&!w.tracker)return card;
   const more=el('button',{type:'button',class:'icon-btn ws-more','aria-label':'Actions for '+w.name,text:'⋯',onclick:e=>{e.stopPropagation();showMenu(e.currentTarget,[
-    {icon:'📂',label:'Open',act:()=>go('folder/'+w.rootId)},w.tracker==='assignments'?{icon:'📚',label:'Assignments',act:()=>go('assignments/'+w.id)}:null,w.tracker==='book'?{icon:'📖',label:'Book plan',act:()=>go('book/'+w.id)}:null,
+    {icon:'📂',label:'Open',act:()=>go('folder/'+w.rootId)},w.tracker==='assignments'?{icon:'📚',label:'Assignments',act:()=>go('assignments/'+w.id)}:null,w.tracker==='book'?{icon:'📖',label:'Book plan',act:()=>go('book/'+w.id)}:null,w.tracker==='credentials'?{icon:'🪪',label:'Credentials',act:()=>go('credentials/'+w.id)}:null,
     w.perm>=4?{icon:'✏️',label:'Edit',act:()=>editWorkspace(w)}:null,w.perm>=4?'-':null,w.perm>=4?{icon:'🗑️',label:'Delete workspace',danger:true,act:()=>deleteWorkspace(w)}:null])}});
   return el('div',{class:'ws-card-wrap'},card,more)}
 async function deleteWorkspace(w){if(w.perm<4)return;
-  const parts=[w.files+' document'+(w.files===1?'':'s')];if(w.tracker==='assignments'&&w.assignments)parts.push(w.assignments.total+' assignment'+(w.assignments.total===1?'':'s'));if(w.tracker==='book'&&w.book)parts.push(w.book.chapters+' chapter'+(w.book.chapters===1?'':'s'),w.book.tasks+' checklist task'+(w.book.tasks===1?'':'s'));if(w.members>1)parts.push((w.members-1)+' other member'+(w.members===2?'':'s'));
+  const parts=[w.files+' document'+(w.files===1?'':'s')];if(w.tracker==='assignments'&&w.assignments)parts.push(w.assignments.total+' assignment'+(w.assignments.total===1?'':'s'));if(w.tracker==='credentials'&&w.creds)parts.push(w.creds.total+' credential'+(w.creds.total===1?'':'s'));if(w.tracker==='book'&&w.book)parts.push(w.book.chapters+' chapter'+(w.book.chapters===1?'':'s'),w.book.tasks+' checklist task'+(w.book.tasks===1?'':'s'));if(w.members>1)parts.push((w.members-1)+' other member'+(w.members===2?'':'s'));
   const body=el('div',{},el('p',{text:`“${w.name}” and everything in it (${parts.join(', ')}) will move to the recycle bin. Members lose access right away.`}),
     el('p',{class:'small muted',text:`You or an administrator can restore it from the Recycle bin within ${settings.recycleDays||93} days; after that it is permanently deleted. Items under legal hold or retention block deletion.`}));
   await openDialog({title:'Delete workspace',danger:true,submit:'Delete workspace',body,fields:[{name:'confirm',label:'Type the workspace name to confirm',required:true,full:1,max:200,placeholder:w.name}],
@@ -3897,6 +4075,80 @@ async function deleteWorkspace(w){if(w.perm<4)return;
 async function editWorkspace(w){await openDialog({title:'Edit workspace — '+w.name,submit:'Save',fields:[{name:'reference',label:w.refLabel,value:w.reference,max:120},{name:'status',label:'Status',type:'select',options:['Active','On hold','Closed','Archived'].map(s=>[s,s]),value:w.status},{name:'description',label:'Description',type:'textarea',full:1,value:w.description,max:2000}],
   onSubmit:async v=>{await api('ws.update',{id:w.id,...v});toast('Workspace updated.');reloadView()}});
 }
+
+/* ── Credentials (Certifications & Licenses workspaces) ── */
+const CRED_PILL={Current:'ok','No expiration':'ok',Expiring:'warn',Expired:'bad',Pending:'',Retired:''};
+const fmtDay=d=>{if(!d)return'—';const[y,m,dd]=d.split('-').map(Number);return new Date(y,m-1,dd).toLocaleDateString(undefined,{month:'short',day:'numeric',year:'numeric'})};
+function credRel(c){if(c.daysLeft==null||c.state==='Retired')return'';const n=c.daysLeft;return n<0?`expired ${-n} day${n===-1?'':'s'} ago`:n===0?'expires today':`in ${n} day${n===1?'':'s'}`}
+const fmtMoney=n=>n==null?'':(+n).toLocaleString(undefined,{style:'currency',currency:'USD'});
+let credFilter='all';
+async function viewCredentials(v){
+  const wsId=route.arg;const d=await api('cred.list',{wsId});const w=d.workspace,s=d.summary;
+  pageHead(v,w.icon+' '+w.name,'Certifications & licenses'+(w.reference?' — '+w.reference:''),[el('button',{class:'btn',onclick:()=>go('folder/'+w.rootId)},'📁 Files'),
+    d.items.length?el('button',{class:'btn',onclick:()=>credCsv(d)},'⬇ Export CSV'):null,d.canEdit?el('button',{class:'btn btn-primary',onclick:()=>editCredential(d,null)},'+ Add credential'):null]);
+  let setF=()=>{};
+  const stat=(val,label,cls,f)=>el('button',{type:'button',class:'stat-card '+(cls||'')+(f===credFilter?' on':''),'data-f':f,onclick:()=>setF(f)},el('div',{class:'stat-value',text:String(val)}),el('div',{class:'stat-label',text:label}));
+  const ceBar=s.ceRequired?el('div',{class:'bar',style:'margin:8px 0 0'},el('span',{style:'width:'+Math.min(100,s.ceEarned/s.ceRequired*100)+'%'})):null;
+  v.append(el('div',{class:'stats-grid'},stat(s.total,'Credentials tracked','','all'),stat(s.current+s.noExpiry,'Current','c-green','current'),
+    stat(s.expiring,'Renewal due (in reminder window)',s.expiring?'c-amber':'','expiring'),stat(s.expired,'Expired',s.expired?'c-red':'','expired'),
+    el('div',{class:'stat-card c-purple',style:'cursor:default'},el('div',{class:'stat-value',style:'font-size:19px',text:s.next?fmtDay(s.next.date):'—'}),el('div',{class:'stat-label',text:s.next?'Next expiration: '+s.next.name+(s.next.holder?' ('+s.next.holder+')':''):'No upcoming expirations'})),
+    s.ceRequired?el('div',{class:'stat-card',style:'cursor:default'},el('div',{class:'stat-value',text:`${+s.ceEarned.toFixed(1)} / ${+s.ceRequired.toFixed(1)}`}),el('div',{class:'stat-label',text:'Continuing-education credits'+(s.fees?` · ${fmtMoney(s.fees)} fees due within a year`:'')}),ceBar):null));
+  v.append(el('p',{class:'tiny muted',style:'margin:-10px 0 14px',text:`Reminders go to this workspace's owner and members when a credential enters its renewal window and again if it expires — in the app${d.emailOn?' and by e-mail':' (e-mail reminders start once e-mail is set up in Administration)'}.`}));
+  if(!d.items.length){v.append(el('div',{class:'empty'},el('div',{class:'big',text:'🪪'}),el('b',{text:'No credentials yet'}),el('p',{text:d.canEdit?'Add certifications, licenses, registrations, clearances, and trainings with their expiration dates. Renewals due and expired items are flagged, and members get reminders.':'Credentials will appear here when a workspace editor adds them.'}),
+    d.canEdit?el('button',{class:'btn btn-primary',onclick:()=>editCredential(d,null)},'+ Add the first credential'):null));return}
+  const holders=[...new Set(d.items.map(c=>c.holder).filter(Boolean))].sort();
+  const hsel=el('select',{class:'inp',style:'width:auto','aria-label':'Holder'});hsel.add(new Option('Everyone',''));holders.forEach(h=>hsel.add(new Option(h,h)));
+  const ksel=el('select',{class:'inp',style:'width:auto','aria-label':'Type'});ksel.add(new Option('All types',''));d.kinds.forEach(k=>ksel.add(new Option(k,k)));
+  const q=el('input',{class:'inp',type:'search',placeholder:'Filter credentials','aria-label':'Filter credentials',style:'max-width:260px'});
+  v.append(el('div',{class:'row',style:'margin-bottom:10px'},holders.length>1?hsel:null,ksel,q));
+  const host=el('div');v.append(host);
+  const match=c=>{switch(credFilter){case'current':return c.state==='Current'||c.state==='No expiration';case'expiring':return c.state==='Expiring';case'expired':return c.state==='Expired';default:return true}};
+  setF=f=>{credFilter=f;draw()};
+  function draw(){host.textContent='';$$('.stats-grid .stat-card[data-f]',v).forEach(x=>x.classList.toggle('on',x.dataset.f===credFilter));
+    const rows=d.items.filter(c=>match(c)&&(!hsel.value||c.holder===hsel.value)&&(!ksel.value||c.kind===ksel.value)&&(!q.value||[c.name,c.issuer,c.holder,c.kind,c.notes,c.docName].join(' ').toLowerCase().includes(q.value.toLowerCase())));
+    if(!rows.length){host.append(el('p',{class:'muted small',style:'padding:14px 4px',text:'No credentials match this view.'}));return}
+    const t=el('table',{class:'list cred-table'},el('thead',{},el('tr',{},el('th',{text:'Credential'}),el('th',{text:'Holder'}),el('th',{class:'hide-sm',text:'Number'}),el('th',{text:'Expires'}),el('th',{text:'Status'}),el('th',{class:'hide-sm',text:'Credits'}),el('th',{class:'hide-sm',text:'Document'}),el('th',{class:'ic'}))));const tb=el('tbody');
+    rows.forEach(c=>{const rel=credRel(c);
+      const more=el('button',{type:'button',class:'icon-btn','aria-label':'More actions for '+c.name,text:'⋯',onclick:e=>{e.stopPropagation();showMenu(e.currentTarget,[
+        {icon:d.canEdit?'✏️':'👁',label:d.canEdit?'Edit':'View details',act:()=>editCredential(d,c)},
+        d.canEdit&&c.expiresOn&&c.state!=='Retired'?{icon:'✅',label:'Record renewal…',act:()=>renewCredential(d,c)}:null,
+        c.verifyUrl?{icon:'🔎',label:'Open verification site',act:()=>window.open(c.verifyUrl,'_blank','noopener,noreferrer')}:null,
+        c.docId?{icon:'📄',label:'Open certificate',act:()=>openNode(c.docId,'file')}:null,
+        d.canEdit?'-':null,d.canEdit?{icon:'🗑️',label:'Delete',danger:true,act:async()=>{if(!await confirmDanger('Delete credential',`Delete “${c.name}”${c.holder?' for '+c.holder:''}? Linked documents are not affected.`))return;try{await api('cred.delete',{wsId,id:c.id});toast('Credential deleted.');reloadView()}catch(err){oops(err)}}}:null])}});
+      tb.append(el('tr',{class:c.state==='Expired'?'late':c.state==='Expiring'?'soon':'',onclick:()=>editCredential(d,c)},
+        el('td',{class:'nm'},c.name,el('div',{class:'tiny muted',style:'font-weight:400',text:[c.kind,c.issuer].filter(Boolean).join(' · ')})),
+        el('td',{class:'small',text:c.holder||'—'}),el('td',{class:'hide-sm small mono',text:c.numberMasked||'—'}),
+        el('td',{style:'white-space:nowrap'},el('div',{class:'small',text:c.expiresOn?fmtDay(c.expiresOn):'No expiration'}),rel?el('div',{class:'due-rel '+(c.state==='Expired'?'bad':c.state==='Expiring'?'warn':''),text:rel}):null),
+        el('td',{},el('span',{class:'pill '+(CRED_PILL[c.state]||''),text:c.state==='Expiring'?'Renewal due':c.state}),c.status!=='Active'&&!['Retired','Pending'].includes(c.state)?el('div',{class:'tiny muted',text:c.status}):null),
+        el('td',{class:'hide-sm small'},c.ceRequired?el('div',{},el('div',{text:`${+(c.ceEarned||0)} / ${+c.ceRequired} ${c.ceUnit}`}),el('div',{class:'bar',style:'height:4px;margin:3px 0 0;min-width:70px'},el('span',{style:'width:'+c.cePct+'%'}))):el('span',{class:'muted',text:'—'})),
+        el('td',{class:'hide-sm small'},c.docId?el('a',{text:c.docName,onclick:e=>{e.stopPropagation();openNode(c.docId,'file')}}):el('span',{class:'muted',text:'—'})),el('td',{class:'ic'},more)))});
+    t.append(tb);host.append(el('div',{class:'table-wrap'},t))}
+  hsel.onchange=draw;ksel.onchange=draw;q.oninput=draw;draw()}
+async function editCredential(d,c){const ro=!d.canEdit,wsId=d.workspace.id;
+  const r=await openDialog({title:ro?'Credential — '+c.name:c?'Edit credential':'New credential',wide:true,submit:ro?'':(c?'Save':'Add credential'),cancel:ro?'Close':'Cancel',
+    fields:[{name:'name',label:'Credential',required:true,full:1,max:200,value:c?.name||'',placeholder:'e.g., PMP, Georgia LPC license, CompTIA Security+'},
+      {name:'kind',label:'Type',type:'select',options:d.kinds.map(k=>[k,k]),value:c?.kind||'Certification'},{name:'issuer',label:'Issuing body',max:160,value:c?.issuer||'',placeholder:'e.g., PMI, state licensing board'},
+      {name:'holder',label:'Holder',max:120,value:c?c.holder:(d.workspace.reference||ACTIVE.name)},{name:'number',label:'Credential / license number',max:120,value:c?.number||'',hint:'Stored encrypted. Viewers see only the last 4 characters.'},
+      {name:'issuedOn',label:'Issued / last renewed',type:'date',value:c?.issuedOn||''},{name:'expiresOn',label:'Expires',type:'date',value:c?.expiresOn||'',hint:'Leave blank if it never expires.'},
+      {name:'leadDays',label:'Remind this many days before',type:'number',min:0,maxv:730,value:c?.leadDays??60},{name:'status',label:'Status',type:'select',options:d.statuses.map(k=>[k,k]),value:c?.status||'Active'},
+      {name:'ceRequired',label:'Credits required per cycle',type:'number',min:0,step:'any',value:c?.ceRequired??''},{name:'ceEarned',label:'Credits earned so far',type:'number',min:0,step:'any',value:c?.ceEarned??''},
+      {name:'ceUnit',label:'Credit unit',type:'select',options:d.ceUnits.map(k=>[k,k]),value:c?.ceUnit||'Hours'},{name:'renewalFee',label:'Renewal fee (USD)',type:'number',min:0,step:'any',value:c?.renewalFee??''},
+      {name:'verifyUrl',label:'Verification link',type:'url',full:1,max:500,value:c?.verifyUrl||'',placeholder:'https://…  (registry or badge page)'},
+      {name:'docId',label:'Certificate / license document',type:'select',full:1,options:[['','— None —'],...d.docs.map(x=>[x.id,x.name])],value:c?.docId||''},
+      {name:'notes',label:'Notes / renewal requirements',type:'textarea',full:1,max:4000,value:c?.notes||''}],
+    onSubmit:ro?null:async v=>{await api('cred.save',{wsId,id:c?.id||'',...v});toast(c?'Credential saved.':'Credential added.');reloadView()}});
+  return r}
+async function renewCredential(d,c){const wsId=d.workspace.id;let next='';
+  if(c.expiresOn&&c.issuedOn){const[a,b]=[c.issuedOn,c.expiresOn].map(x=>new Date(x+'T00:00:00'));const e=new Date(b);e.setTime(b.getTime()+(b-a));next=localDay(e)}
+  await openDialog({title:'Record renewal — '+c.name,submit:'Save renewal',body:el('p',{class:'small muted',text:`Currently expires ${fmtDay(c.expiresOn)}. Saving sets the status to Active`+(c.ceRequired?', starts a new credit cycle,':'')+' and re-arms reminders for the new date.'}),
+    fields:[{name:'expiresOn',label:'New expiration date',type:'date',required:true,value:next},{name:'issuedOn',label:'Renewed on',type:'date',value:localDay()},
+      c.ceRequired?{name:'keepCredits',label:'Keep the credits earned so far (do not reset to 0)',type:'checkbox',value:false}:null].filter(Boolean),
+    onSubmit:async v=>{await api('cred.renew',{wsId,id:c.id,...v});toast('Renewal recorded.');reloadView()}})}
+function credCsv(d){const esc=x=>{x=x==null?'':String(x);if(/^[=+\-@\t\r]/.test(x))x="'"+x;return /[",\n]/.test(x)?'"'+x.replace(/"/g,'""')+'"':x};
+  const head=['Credential','Type','Issuer','Holder','Number (masked)','Issued','Expires','Status','State','Credits earned','Credits required','Credit unit','Renewal fee','Verification link','Document','Notes'];
+  const rows=d.items.map(c=>[c.name,c.kind,c.issuer,c.holder,c.numberMasked,c.issuedOn,c.expiresOn,c.status,c.state,c.ceEarned,c.ceRequired,c.ceUnit,c.renewalFee,c.verifyUrl,c.docName,c.notes]);
+  const blob=new Blob(['\ufeff'+[head,...rows].map(r=>r.map(esc).join(',')).join('\r\n')],{type:'text/csv;charset=utf-8'});
+  const u=URL.createObjectURL(blob);const l=el('a',{href:u,download:d.workspace.name.replace(/[^\w .-]+/g,'_')+' - credentials.csv'});document.body.append(l);l.click();l.remove();setTimeout(()=>URL.revokeObjectURL(u),2000)}
 
 /* ── Book project (Ebook / Paper Book Project workspaces) ── */
 const fmtN=n=>(+n||0).toLocaleString();
@@ -4297,14 +4549,14 @@ function showUserMenu(e){showMenu(e.currentTarget,[{icon:'👤',label:'My accoun
 function showHelp(){const ul=(...li)=>el('ul',{style:'padding-left:18px;font-size:13.5px;line-height:1.6'},...li.map(x=>el('li',{text:x})));
   openDialog({title:'How to use FileShareNow',wide:true,submit:'',cancel:'Close',body:el('div',{},
     el('h4',{text:'Content'}),ul('My Files is your personal space. Upload with the Upload button or by dragging files onto the page — drag a whole folder (or use Upload folder) to upload it with all its subfolders; every file is encrypted at rest and fingerprinted (SHA-256).','Click a file to open its Details: preview, properties, sharing, versions, comments, workflow, assistant, and activity.','Uploading a file with the same name, or using “New version”, keeps the earlier versions; restore any of them from Versions.','Create .md, .txt, or .csv documents and edit them in the browser with “New document”.','Deleted items go to the Recycle bin and can be restored until the retention period ends.'),
-    el('h4',{text:'Business workspaces'}),ul('A workspace groups content, people, and tasks for a project, contract, opportunity, case, employee file, proposal, or course. Pick a business scenario and the folder structure is created for you.','A Course / School Assignments workspace adds an assignment tracker (📚 Assignments on the workspace banner): due dates, status, points, weights, a running grade, overdue alerts, and CSV export. Upcoming and overdue work also appears on the Dashboard.','An Ebook / Paper Book Project workspace adds a book plan (📖 Book plan on the banner): chapters with status and word counts (counted from the linked manuscript file), progress toward the word target and estimated page count, and a production checklist for ebook and print — editing, cover, formatting, ISBN, upload, and launch.','Workspace members are managed from the workspace banner (👥 Members). Managers can delete a workspace from its banner or the ⋯ menu on the Workspaces page; it goes to the recycle bin, and restoring it brings the workspace back with its members and assignments.'),
+    el('h4',{text:'Business workspaces'}),ul('A workspace groups content, people, and tasks for a project, contract, opportunity, case, employee file, proposal, or course. Pick a business scenario and the folder structure is created for you.','A Course / School Assignments workspace adds an assignment tracker (📚 Assignments on the workspace banner): due dates, status, points, weights, a running grade, overdue alerts, and CSV export. Upcoming and overdue work also appears on the Dashboard.','An Ebook / Paper Book Project workspace adds a book plan (📖 Book plan on the banner): chapters with status and word counts (counted from the linked manuscript file), progress toward the word target and estimated page count, and a production checklist for ebook and print — editing, cover, formatting, ISBN, upload, and launch.','A Certifications & Licenses workspace adds a credentials tracker (🪪 Credentials on the banner): holder, issuer, credential number (encrypted; Viewers see only the last 4 characters), issue and expiration dates, continuing-education credits, renewal fees, verification links, and the certificate file. Workspace members get a reminder (in the app, and by e-mail when it is set up) when a credential enters its renewal window and again if it expires.','Workspace members are managed from the workspace banner (👥 Members). Managers can delete a workspace from its banner or the ⋯ menu on the Workspaces page; it goes to the recycle bin, and restoring it brings the workspace back with its members and assignments.'),
     el('h4',{text:'Sharing'}),ul('Share with people as Viewer, Commenter, Editor, or Manager. Folder sharing applies to everything inside.','“Get link” creates a public link for people outside the system, with optional password, expiration date, view-only mode, and download limit. Every view and download is logged.','Confidential items need a password on public links. Restricted items cannot have public links.'),
     el('h4',{text:'Workflows and signatures'}),ul('Start an approval, review, or digital-signature workflow on any document. People act in order from Tasks & Workflows.','Signing requires typing your full name and re-entering your password; the signature is bound to the document fingerprint and recorded in the audit log.'),
     el('h4',{text:'E-mail and notifications'}),ul('✉ Email sends links to selected items (never attachments) to people, notification groups, or any address; recipients sign in to open them. “Email this link” sends a public link.','On a folder or workspace, 🔔 Notifications chooses which notification groups and addresses get a summary e-mail, and for which activity (uploads, edits, deletions, comments, sharing, public-link downloads, workflows, governance changes). Activity is grouped into one e-mail.','Personal notices — items shared with you, tasks waiting for you, @mentions — are also e-mailed to the address on your profile.','Administrators set up the mail server and notification groups in Administration → Email & notifications.'),
     el('h4',{text:'Demo mode'}),ul('In demo mode, people sign in by picking their name — no password, MFA, or lockout. Administrators can add users without a password, or add one sample user per role. Use sample data only, and set real passwords before turning demo mode off.'),
     el('h4',{text:'Governance'}),ul('Classify items Public, Internal, Confidential, or Restricted. Documents containing SSNs or payment card numbers are classified Restricted automatically.','Retention dates prevent deletion before a date. Administrators and Content Managers can place legal holds that block changes and deletion.'),
     el('h4',{text:'Security'}),ul('Strong passwords plus an authenticator-app code, lockout after repeated failures, a '+settings.timeoutMin+'-minute inactivity lock, and session termination.','Role-based access enforced on the server, CSRF protection, strict Content-Security-Policy, and a tamper-evident (hash-chained) audit log.'),
-    el('p',{class:'tiny muted',style:'margin-top:10px',text:'FileShareNow v1.4 • Designed and developed by John H. Hinson III, PhD • Feature model inspired by OpenText Core Content Management; not affiliated with OpenText.'}))})}
+    el('p',{class:'tiny muted',style:'margin-top:10px',text:'FileShareNow v1.5 • Designed and developed by John H. Hinson III, PhD • Feature model inspired by OpenText Core Content Management; not affiliated with OpenText.'}))})}
 
 /* ════════════ START ════════════ */
 function applyChrome(){$('#chipAvatar').textContent=initials(ACTIVE.name);$('#chipName').textContent=ACTIVE.name;$('#chipRole').textContent=ROLES[ACTIVE.role]||ACTIVE.role;$('#navAdmin').hidden=!(can('viewAudit')||can('manageUsers'))}
